@@ -1,3 +1,5 @@
+**English** | [简体中文](README.zh_CN.md)
+
 # Zero-G Offload
 
 **Lift heavy coding weight off your primary agent.**  
@@ -148,7 +150,10 @@ zero-g-offload/
 ├── plugin.json                 # Antigravity plugin manifest
 ├── mcp_config.json             # Built-in MCP server registration
 ├── install.ps1                 # Windows one-click installer
+├── uninstall.ps1               # Windows one-click uninstaller (supports -KeepData)
 ├── AGENT.md                    # Agent-readable automated installation runbook
+├── README.md                   # English documentation
+├── README.zh_CN.md             # Simplified Chinese documentation
 ├── LICENSE                     # MIT License
 ├── .env.example                # Template for API credentials (.env is git-ignored)
 ├── config/
@@ -171,7 +176,7 @@ zero-g-offload/
 
 ---
 
-## Development & Testing
+## Development, Testing & Uninstall
 
 ```powershell
 # Rebuild single-file dashboard HTML (only needed after editing ui/src/* or ui/template.html)
@@ -182,6 +187,9 @@ cd ..
 
 # Run full unit & integration test suite
 python -m unittest discover -s tests -v
+
+# One-click uninstall (add -KeepData to preserve .env keys and data/ usage history)
+powershell -ExecutionPolicy Bypass -File ./uninstall.ps1
 ```
 
 ---
