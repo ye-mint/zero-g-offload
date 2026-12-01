@@ -1,0 +1,17 @@
+{
+  "active_provider": "deepseek-harness",
+  "providers": {
+    "deepseek-harness": {
+      "label": "DeepSeek Harness",
+      "adapter": "dsh",
+      "model": "deepseek-flash",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "base_url": "",
+      "command": "",
+      "args_template": [],
+      "source": "preset",
+      "vendor": "deepseek-harness",
+      "description": "DeepSeek Harness 本地无头子代理"
+    }
+  }
+}

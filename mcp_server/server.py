@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""MCP App server exposing universal subagent monitoring, pricing, API, and settings controls."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from zero_g_offload.adapters import list_adapter_types  # noqa: E402
+from zero_g_offload.cli import build_doctor_report  # noqa: E402
+from zero_g_offload.config import (  # noqa: E402
+    POLICY_PRESETS,
+    apply_policy_preset,
+    load_env_vars,
+    load_policy,
+    load_settings,
+    resolve_debug_log_file,
+    resolve_settings_file,
+    save_policy,
+    save_settings,
+)
+from zero_g_offload.debug_log import debug_log  # noqa: E402
+from zero_g_offload.pricing import (  # noqa: E402
+    ensure_fresh_exchange_rate,
+    load_pricing,
+    save_pricing,
+    set_display_currency,
+    sync_online_pricing,
+)
+from zero_g_offload.providers import (  # noqa: E402
+    build_mcp_client_configs,
+    delete_provider,
+    list_providers_with_status,
+    list_vendor_presets,
+    set_active_provider,
+    set_env_secret,
+    upsert_provider,
+)
+from zero_g_offload.telemetry import load_usage_records, summarize_usage  # noqa: E402
+
+APP_URI = "ui://zero-g-offload/dashboard.html"
+DASHBOARD_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "dashboard.html"
+
+OPEN_DASHBOARD_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Zero-G Offload"},
+            {"type": "global", "title": "Zero-G Offload"},
+        ]
+    },
+}
+
+APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
+
+mcp = FastMCP("zero-g-offload-monitor")
+
+
+def assemble_dashboard_state(
+    *,
+    live_doctor: bool = False,
+    include_debug: bool | None = None,
+) -> dict[str, Any]:
+    """Build the complete structured payload consumed by the MCP App dashboard."""
+    env, _source, _env_path = load_env_vars()
+    settings = load_settings()
+    settings_path = resolve_settings_file()
+    debug_log_path = resolve_debug_log_file()
+    policy = load_policy()
+    pricing = ensure_fresh_exchange_rate(load_pricing())
+    show_details = bool(settings["ui"]["show_call_details"]) if include_debug is None else bool(include_debug)
+    records = load_usage_records()
+    usage = summarize_usage(
+        records,
+        pricing_cfg=pricing,
+        recent_limit=25 if show_details else 0,
+    )
+    doctor_report, _code = build_doctor_report(live=live_doctor)
+    active_provider, providers = list_providers_with_status(env)
+    return {
+        "debug_enabled": show_details,
+        "settings": settings,
+        "settings_file": str(settings_path),
+        "settings_uri": settings_path.as_uri(),
+        "debug_log_file": str(debug_log_path),
+        "debug_log_uri": debug_log_path.as_uri(),
+        "policy": policy,
+        "presets": POLICY_PRESETS,
+        "usage": usage,
+        "pricing": pricing,
+        "active_provider": active_provider,
+        "providers": providers,
+        "vendor_presets": list_vendor_presets(),
+        "adapters": list_adapter_types(),
+        "mcp_exports": build_mcp_client_configs(),
+        "doctor": {
+            "ready": doctor_report["ready"],
+            "status": doctor_report["status"],
+            "dsh_bin": doctor_report["dsh_bin"],
+            "active_provider": doctor_report["active_provider"],
+            "active_model": doctor_report["active_model"],
+            "api_key": doctor_report["api_key"],
+            "next_step": doctor_report.get("next_step"),
+            "live_check": doctor_report.get("live_check"),
+        },
+    }
+
+
+def _summary_text(state: dict[str, Any], prefix: str = "Zero-G Offload") -> str:
+    policy = state["policy"]
+    today = state["usage"]["today"]
+    cur = state["pricing"].get("display_currency", "CNY")
+    cost = today["cost_usd"] if cur == "USD" else today["cost_cny"]
+    sym = "$" if cur == "USD" else "¥"
+    return (
+        f"{prefix}: provider={state['active_provider']}, enabled={policy['enabled']}, "
+        f"intensity={policy['intensity']}, today={today['calls']} calls / "
+        f"{today['total_tokens']} tokens / {sym}{cost:.2f}."
+    )
+
+
+@mcp.resource(
+    APP_URI,
+    name="Zero-G Offload Dashboard",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def dashboard_html() -> str:
+    """Serve the self-contained single-file MCP App HTML."""
+    if not DASHBOARD_HTML_PATH.is_file():
+        return (
+            "<!DOCTYPE html><html><body><p>Dashboard UI not built yet: "
+            f"{DASHBOARD_HTML_PATH}</p></body></html>"
+        )
+    return DASHBOARD_HTML_PATH.read_text(encoding="utf-8")
+
+
+@mcp.tool(
+    name="open_dashboard",
+    title="Open Zero-G Offload",
+    description="Open the Zero-G Offload activity monitor, API manager, policy controller, and settings panel.",
+    meta=OPEN_DASHBOARD_META,
+)
+def open_dashboard() -> CallToolResult:
+    """Open the Zero-G Offload dashboard."""
+    state = assemble_dashboard_state()
+    debug_log("mcp", "open_dashboard", {"provider": state["active_provider"], "ready": state["doctor"]["ready"]})
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_get_dashboard_state",
+    title="Get Latest Dashboard State",
+    meta=APP_ONLY_META,
+)
+def app_get_dashboard_state(include_debug: bool | None = None) -> CallToolResult:
+    """App-only tool for live polling and manual refresh."""
+    state = assemble_dashboard_state(include_debug=include_debug)
+    return CallToolResult(
+        content=[TextContent(type="text", text="ok")],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_update_settings",
+    title="Save UI & General Settings",
+    meta=APP_ONLY_META,
+)
+def app_update_settings(ui: dict[str, Any], enabled: bool | None = None) -> CallToolResult:
+    """App-only tool to persist language, currency, refresh interval, call detail, plugin switch, and debug mode."""
+    try:
+        current = load_settings()
+        merged_ui = {**current["ui"], **(ui or {})}
+        merged_policy = (
+            {**current["policy"], "enabled": bool(enabled)}
+            if enabled is not None
+            else dict(current["policy"])
+        )
+        saved = save_settings({**current, "ui": merged_ui, "policy": merged_policy})
+        set_display_currency(saved["ui"]["display_currency"])
+        if saved["ui"].get("debug_mode"):
+            debug_log("mcp", "app_update_settings", {"ui": saved["ui"], "enabled": saved["policy"]["enabled"]})
+    except ValueError as exc:
+        debug_log("mcp", "app_update_settings_error", {"error": str(exc)})
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state(include_debug=saved["ui"]["show_call_details"])
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Settings saved"))],
+        structuredContent=state,
+    )
+
+
+def _open_path_in_os(target: Path) -> None:
+    if hasattr(os, "startfile"):
+        os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+
+
+@mcp.tool(
+    name="app_open_config_file",
+    title="Open Configuration File",
+    meta=APP_ONLY_META,
+)
+def app_open_config_file() -> CallToolResult:
+    """App-only tool to open config/settings.jsonc in the OS default editor as fallback."""
+    settings_path = resolve_settings_file()
+    if not settings_path.is_file():
+        save_settings(load_settings())
+    try:
+        _open_path_in_os(settings_path)
+    except OSError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    return CallToolResult(
+        content=[TextContent(type="text", text=str(settings_path))],
+        structuredContent={"settings_file": str(settings_path)},
+    )
+
+
+@mcp.tool(
+    name="app_open_debug_log",
+    title="Open DEBUG Log File",
+    meta=APP_ONLY_META,
+)
+def app_open_debug_log() -> CallToolResult:
+    """App-only tool to ensure data/debug.log exists and open it in the OS default viewer."""
+    log_path = resolve_debug_log_file()
+    if not log_path.is_file():
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("# Zero-G Offload DEBUG Log\n", encoding="utf-8")
+    try:
+        _open_path_in_os(log_path)
+    except OSError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    return CallToolResult(
+        content=[TextContent(type="text", text=str(log_path))],
+        structuredContent={"debug_log_file": str(log_path)},
+    )
+
+
+@mcp.tool(
+    name="app_apply_preset",
+    title="Apply Policy Preset",
+    meta=APP_ONLY_META,
+)
+def app_apply_preset(intensity: str) -> CallToolResult:
+    """App-only tool to switch policy intensity preset."""
+    try:
+        apply_policy_preset(intensity)
+        debug_log("mcp", "app_apply_preset", {"intensity": intensity})
+    except ValueError as exc:
+        debug_log("mcp", "app_apply_preset_error", {"intensity": intensity, "error": str(exc)})
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Preset applied"))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_update_policy",
+    title="Save Custom Policy",
+    meta=APP_ONLY_META,
+)
+def app_update_policy(policy: dict[str, Any]) -> CallToolResult:
+    """App-only tool to validate and persist custom policy settings."""
+    try:
+        saved = save_policy(policy)
+        debug_log("mcp", "app_update_policy", {"intensity": saved["intensity"], "enabled": saved["enabled"]})
+    except ValueError as exc:
+        debug_log("mcp", "app_update_policy_error", {"error": str(exc)})
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Policy updated"))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_set_active_provider",
+    title="Set Active Provider",
+    meta=APP_ONLY_META,
+)
+def app_set_active_provider(provider_id: str) -> CallToolResult:
+    """App-only tool to switch active_provider."""
+    try:
+        set_active_provider(provider_id)
+        debug_log("mcp", "app_set_active_provider", {"provider_id": provider_id})
+    except ValueError as exc:
+        debug_log("mcp", "app_set_active_provider_error", {"provider_id": provider_id, "error": str(exc)})
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Provider switched"))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_upsert_provider",
+    title="Save Provider Configuration",
+    meta=APP_ONLY_META,
+)
+def app_upsert_provider(
+    provider_id: str,
+    config: dict[str, Any],
+    api_key: str | None = None,
+) -> CallToolResult:
+    """App-only tool to upsert a provider and optionally store its API key in .env."""
+    try:
+        saved_all = upsert_provider(provider_id, config)
+        pid = provider_id.strip().lower()
+        saved_entry = saved_all.get("providers", {}).get(pid, {})
+        key_env = str(saved_entry.get("api_key_env") or "").strip().upper()
+        if api_key and api_key.strip() and key_env:
+            set_env_secret(key_env, api_key.strip())
+        debug_log("mcp", "app_upsert_provider", {"provider_id": pid, "adapter": saved_entry.get("adapter"), "model": saved_entry.get("model"), "api_key_updated": bool(api_key and api_key.strip())})
+    except ValueError as exc:
+        debug_log("mcp", "app_upsert_provider_error", {"provider_id": provider_id, "error": str(exc)})
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Saved provider {provider_id}")],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_delete_provider",
+    title="Delete Provider",
+    meta=APP_ONLY_META,
+)
+def app_delete_provider(provider_id: str) -> CallToolResult:
+    """App-only tool to delete a non-active provider."""
+    try:
+        delete_provider(provider_id)
+        debug_log("mcp", "app_delete_provider", {"provider_id": provider_id})
+    except ValueError as exc:
+        debug_log("mcp", "app_delete_provider_error", {"provider_id": provider_id, "error": str(exc)})
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Deleted provider {provider_id}")],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_update_pricing",
+    title="Save Pricing Config",
+    meta=APP_ONLY_META,
+)
+def app_update_pricing(
+    display_currency: str,
+    usd_to_cny: float,
+    models: dict[str, Any],
+) -> CallToolResult:
+    """App-only tool to update currency, FX rate, and per-1M token model prices."""
+    try:
+        save_pricing(
+            {
+                "display_currency": display_currency,
+                "usd_to_cny": usd_to_cny,
+                "models": models,
+            }
+        )
+    except ValueError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Pricing updated"))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_set_display_currency",
+    title="Switch Display Currency",
+    meta=APP_ONLY_META,
+)
+def app_set_display_currency(display_currency: str) -> CallToolResult:
+    """App-only tool to switch display currency (CNY/USD)."""
+    try:
+        set_display_currency(display_currency)
+    except ValueError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Currency switched"))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_sync_pricing",
+    title="Sync Online FX & Model Pricing",
+    meta=APP_ONLY_META,
+)
+def app_sync_pricing() -> CallToolResult:
+    """App-only tool to refresh live USD/CNY exchange rate and online model pricing."""
+    sync_online_pricing()
+    state = assemble_dashboard_state()
+    debug_log("mcp", "app_sync_pricing", {"models": len(state["pricing"].get("models", {}))})
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Online pricing synced"))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_run_doctor",
+    title="Run Environment Test",
+    meta=APP_ONLY_META,
+)
+def app_run_doctor(live: bool = False) -> CallToolResult:
+    """App-only tool to run environment diagnostics without exposing secret values."""
+    state = assemble_dashboard_state(live_doctor=live)
+    debug_log("mcp", "app_run_doctor", {"live": live, "ready": state["doctor"]["ready"], "provider": state["doctor"]["active_provider"]})
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Environment test finished"))],
+        structuredContent=state,
+    )
+
+
+if __name__ == "__main__":
+    mcp.run()

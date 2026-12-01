@@ -1,0 +1,94 @@
+{
+  "display_currency": "CNY",
+  "usd_to_cny": 6.6676,
+  "rate_source": "https://open.er-api.com/v6/latest/USD",
+  "rate_updated_at": "2026-12-01T22:38:35+08:00",
+  "pricing_source": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+  "pricing_updated_at": "2026-12-01T22:38:35+08:00",
+  "models": {
+    "deepseek-flash": {
+      "currency": "USD",
+      "input_per_1m": 0.3,
+      "cache_read_per_1m": 0.006,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 1.2
+    },
+    "deepseek-chat": {
+      "currency": "USD",
+      "input_per_1m": 0.28,
+      "cache_read_per_1m": 0.028,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 0.42
+    },
+    "deepseek-reasoner": {
+      "currency": "USD",
+      "input_per_1m": 0.28,
+      "cache_read_per_1m": 0.028,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 0.42
+    },
+    "gpt-4o-mini": {
+      "currency": "USD",
+      "input_per_1m": 0.15,
+      "cache_read_per_1m": 0.075,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 0.6
+    },
+    "o4-mini": {
+      "currency": "USD",
+      "input_per_1m": 1.1,
+      "cache_read_per_1m": 0.275,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 4.4
+    },
+    "claude-sonnet-4": {
+      "currency": "USD",
+      "input_per_1m": 3.0,
+      "cache_read_per_1m": 0.3,
+      "cache_write_per_1m": 3.75,
+      "output_per_1m": 15.0
+    },
+    "_default": {
+      "currency": "USD",
+      "input_per_1m": 0.3,
+      "cache_read_per_1m": 0.03,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 1.2
+    },
+    "gpt-4o": {
+      "currency": "USD",
+      "input_per_1m": 2.5,
+      "cache_read_per_1m": 1.25,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 10.0
+    },
+    "gemini-2.5-flash": {
+      "currency": "USD",
+      "input_per_1m": 0.3,
+      "cache_read_per_1m": 0.03,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 2.5
+    },
+    "gemini-2.5-pro": {
+      "currency": "USD",
+      "input_per_1m": 1.25,
+      "cache_read_per_1m": 0.125,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 10.0
+    },
+    "qwen-plus": {
+      "currency": "USD",
+      "input_per_1m": 0.4,
+      "cache_read_per_1m": 0.0,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 1.2
+    },
+    "qwen-max": {
+      "currency": "USD",
+      "input_per_1m": 1.6,
+      "cache_read_per_1m": 0.0,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 6.4
+    }
+  }
+}

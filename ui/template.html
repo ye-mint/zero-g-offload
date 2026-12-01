@@ -1,0 +1,994 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zero-G Offload</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg-primary: var(--color-background-primary, #f6f8fb);
+      --bg-secondary: var(--color-background-secondary, #ffffff);
+      --bg-tertiary: var(--color-background-tertiary, #edf1f7);
+      --text-primary: var(--color-text-primary, #171c26);
+      --text-secondary: var(--color-text-secondary, #5b6475);
+      --text-tertiary: var(--color-text-tertiary, #828b9c);
+      --border-primary: var(--color-border-primary, #dce2ec);
+      --border-secondary: var(--color-border-secondary, #edf0f6);
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.12);
+      --success: var(--color-text-success, #16a34a);
+      --success-bg: var(--color-background-success, rgba(22, 163, 74, 0.14));
+      --warning: var(--color-text-warning, #d97706);
+      --warning-bg: var(--color-background-warning, rgba(217, 119, 6, 0.14));
+      --danger: var(--color-text-danger, #dc2626);
+      --danger-bg: var(--color-background-danger, rgba(220, 38, 38, 0.14));
+      --heat-0: var(--bg-tertiary);
+      --heat-1: rgba(59, 130, 246, 0.24);
+      --heat-2: rgba(59, 130, 246, 0.46);
+      --heat-3: rgba(59, 130, 246, 0.72);
+      --heat-4: #2563eb;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --font: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 18px;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+    }
+
+    .header-left, .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .title { font-size: 15.5px; font-weight: 600; margin: 0; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 500;
+      background: var(--bg-tertiary);
+      color: var(--text-secondary);
+    }
+    .badge.ok { background: var(--success-bg); color: var(--success); }
+    .badge.warn { background: var(--warning-bg); color: var(--warning); }
+    .badge.danger { background: var(--danger-bg); color: var(--danger); }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      padding: 5px 11px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--accent); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.danger-outline { color: var(--danger); border-color: var(--border-primary); }
+    .btn.sm { padding: 3px 9px; font-size: 11.5px; }
+    .btn.icon-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 14px;
+      line-height: 1;
+    }
+
+    .toggle-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-secondary);
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--border-primary);
+      padding-bottom: 6px;
+    }
+
+    .tab-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 6px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .tab-panel { display: none; flex-direction: column; gap: 14px; }
+    .tab-panel.active { display: flex; }
+
+    .banner {
+      padding: 9px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--warning-bg);
+      color: var(--warning);
+      font-size: 12px;
+      display: none;
+    }
+    .banner.show { display: block; }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .metric-card {
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+      gap: 4px;
+    }
+
+    .metric-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-height: 22px;
+      margin-bottom: 2px;
+    }
+
+    .metric-label { color: var(--text-secondary); font-size: 12px; margin-bottom: 0; }
+    .metric-value { font-size: 21px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; }
+    .metric-value.ok { color: var(--success); }
+    .metric-value.warn { color: var(--warning); }
+    .metric-value.danger { color: var(--danger); }
+    .metric-sub { color: var(--text-tertiary); font-size: 11.5px; margin-top: 2px; }
+
+    .btn.currency-chip {
+      padding: 1px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      border-radius: 999px;
+      line-height: 18px;
+    }
+
+    .progress-track {
+      height: 5px;
+      background: var(--bg-tertiary);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 7px;
+    }
+    .progress-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+    .progress-fill.warn { background: var(--warning); }
+    .progress-fill.danger { background: var(--danger); }
+
+    .section-title {
+      font-size: 14px;
+      font-weight: 600;
+      margin: 0 0 10px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .seg-group { display: inline-flex; gap: 4px; }
+    .seg-btn {
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-secondary);
+      padding: 3px 9px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .seg-btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+
+    .two-col { display: grid; grid-template-columns: 1fr 1.25fr; gap: 12px; }
+    @media (max-width: 820px) { .two-col { grid-template-columns: 1fr; } }
+
+    .heat-wrap { display: flex; flex-direction: column; gap: 10px; }
+    .cal-grid-outer {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      overflow-x: auto;
+      padding: 4px 2px;
+    }
+    .cal-left-col, .cal-right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .cal-months-spacer { height: 15px; }
+    .cal-months {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 17px;
+      gap: 4px;
+      height: 15px;
+      align-items: center;
+      font-size: 10px;
+      color: var(--text-tertiary);
+    }
+    .cal-month-lbl {
+      white-space: nowrap;
+      overflow: visible;
+      line-height: 1;
+    }
+    .cal-weekdays {
+      display: grid;
+      grid-template-rows: repeat(7, 17px);
+      gap: 4px;
+      font-size: 10.5px;
+      color: var(--text-tertiary);
+      align-items: center;
+      padding-right: 2px;
+    }
+    .cal-cells {
+      display: grid;
+      grid-auto-flow: column;
+      grid-template-rows: repeat(7, 17px);
+      grid-auto-columns: 17px;
+      gap: 4px;
+    }
+    .cal-cell {
+      width: 17px;
+      height: 17px;
+      border-radius: 4px;
+      background: var(--heat-0);
+      border: 1px solid transparent;
+      cursor: pointer;
+      padding: 0;
+      transition: transform 0.1s ease, border-color 0.1s ease;
+    }
+    .cal-cell:hover:not(.future) { transform: scale(1.15); border-color: var(--text-secondary); }
+    .cal-cell.future { cursor: default; pointer-events: none; }
+
+    .heat-tiles {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px;
+      padding: 2px 0;
+    }
+    .heat-tile {
+      appearance: none;
+      border-radius: 7px;
+      background: var(--heat-0);
+      border: 1px solid var(--border-secondary);
+      color: var(--text-primary);
+      padding: 8px 8px;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transition: transform 0.1s ease, border-color 0.1s ease;
+    }
+    .heat-tile:hover { transform: translateY(-1px); border-color: var(--text-secondary); }
+    .heat-tile-label { font-size: 11px; opacity: 0.85; }
+    .heat-tile-val { font-size: 12.5px; font-weight: 600; }
+
+    .lvl-0 { background: var(--heat-0); }
+    .lvl-1 { background: var(--heat-1); }
+    .lvl-2 { background: var(--heat-2); }
+    .lvl-3 { background: var(--heat-3); color: #ffffff; }
+    .lvl-4 { background: var(--heat-4); color: #ffffff; }
+    .today { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .selected { border-color: var(--text-primary); }
+
+    .cal-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .cal-legend {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--text-tertiary);
+    }
+    .cal-legend-box {
+      width: 11px;
+      height: 11px;
+      border-radius: 2.5px;
+      display: inline-block;
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border-secondary);
+      white-space: nowrap;
+    }
+    th { color: var(--text-secondary); font-weight: 500; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .empty-state { color: var(--text-tertiary); padding: 16px 0; text-align: center; }
+
+    .model-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 10px;
+    }
+
+    .model-card {
+      min-height: 92px;
+      padding: 12px 14px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .model-card.active { border-color: var(--accent); background: var(--accent-soft); }
+    .model-card-head { display: flex; flex-direction: column; gap: 2px; }
+    .model-card-name {
+      font-size: 14px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .model-card-sub {
+      font-size: 11.5px;
+      color: var(--text-tertiary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .model-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+    .state-pill {
+      appearance: none;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-secondary);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .state-pill:hover { border-color: var(--accent); color: var(--text-primary); }
+    .state-pill.active {
+      background: var(--success-bg);
+      border-color: transparent;
+      color: var(--success);
+      cursor: default;
+    }
+
+    .add-model-card {
+      min-height: 92px;
+      padding: 12px 14px;
+      border-radius: var(--radius);
+      border: 1.5px dashed var(--border-primary);
+      background: transparent;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .add-model-card:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.55);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 100;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal-dialog {
+      width: 100%;
+      max-width: 520px;
+      max-height: 88vh;
+      overflow-y: auto;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24);
+    }
+
+    .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .modal-title { font-size: 15px; font-weight: 600; margin: 0; }
+
+    .modal-seg {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: var(--bg-primary);
+      padding: 4px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-secondary);
+    }
+    .modal-seg-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .modal-seg-btn.active {
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+    }
+
+    .form-stack { display: flex; flex-direction: column; gap: 10px; }
+
+    .setting-box {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .preset-card {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .preset-card.active { border-color: var(--accent); background: var(--accent-soft); }
+    .card-top { display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px 12px;
+      margin-bottom: 12px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11.5px; color: var(--text-secondary); }
+    .field input, .field select {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-size: 12.5px;
+    }
+    .field input:disabled { opacity: 0.65; }
+
+    .switches-row, .modes-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: var(--radius-sm);
+      align-items: center;
+    }
+
+    .modes-help-box {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: -6px;
+      margin-bottom: 12px;
+      padding: 9px 12px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius-sm);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .modes-help-box.open { display: flex; }
+
+    .btn.currency-toggle {
+      width: 100%;
+      padding: 7px 10px;
+      text-align: center;
+      font-weight: 600;
+    }
+
+    .field.field-wide {
+      grid-column: span 2;
+    }
+    @media (max-width: 520px) {
+      .field.field-wide { grid-column: span 1; }
+    }
+
+    .input-addon-group {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+    .input-addon-group input {
+      flex: 1;
+      min-width: 0;
+    }
+    .btn.quota-mode-btn {
+      white-space: nowrap;
+      padding: 7px 12px;
+      font-weight: 600;
+    }
+
+    .settings-tools-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 480px) {
+      .settings-tools-row { grid-template-columns: 1fr; }
+    }
+    .setting-box.compact {
+      padding: 8px 10px;
+      gap: 6px;
+      justify-content: space-between;
+    }
+    .setting-box.compact .btn.sm {
+      width: 100%;
+    }
+
+    .footer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .toast { font-size: 12px; color: var(--text-secondary); }
+    .toast.ok { color: var(--success); }
+    .toast.err { color: var(--danger); }
+
+    pre.code-block {
+      margin: 6px 0 0 0;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      overflow-x: auto;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="header-left">
+        <h1 id="appTitle" class="title">控制面板</h1>
+      </div>
+      <div class="header-actions">
+        <button id="refreshBtn" class="btn icon-btn" type="button" title="立即刷新" aria-label="Refresh">↻</button>
+        <button id="settingsBtn" class="btn icon-btn" type="button" title="设置" aria-label="Settings">⚙</button>
+        <button id="helpBtn" class="btn icon-btn" type="button" title="跨 Agent 接入指南" aria-label="Help">?</button>
+      </div>
+    </header>
+
+    <div id="alertBanner" class="banner"></div>
+
+    <!-- 统一控制面板 -->
+    <section id="tab-control-panel" class="tab-panel active">
+      <div class="metrics-grid">
+        <div class="card metric-card">
+          <div class="metric-label-row">
+            <span id="todayLabel" class="metric-label">-</span>
+            <button id="currencyToggleBtn" class="btn currency-chip" type="button" title="点击切换币种">CNY</button>
+          </div>
+          <div id="todayMainVal" class="metric-value">-</div>
+          <div id="todaySubVal" class="metric-sub">-</div>
+          <div class="progress-track"><div id="tokenProgress" class="progress-fill" style="width:0%"></div></div>
+        </div>
+        <div class="card metric-card">
+          <div class="metric-label-row">
+            <span id="statusCardLabel" class="metric-label">目前状态</span>
+          </div>
+          <div id="statusMainVal" class="metric-value">-</div>
+          <div id="statusSubVal" class="metric-sub">-</div>
+        </div>
+        <div class="card metric-card">
+          <div class="metric-label-row">
+            <span id="quotaCardLabel" class="metric-label">剩余设定额度</span>
+          </div>
+          <div id="quotaMainVal" class="metric-value">-</div>
+          <div id="quotaSubVal" class="metric-sub">-</div>
+        </div>
+        <div class="card metric-card">
+          <div class="metric-label-row">
+            <span id="totalTokCardLabel" class="metric-label">累计消耗子代理 Token</span>
+          </div>
+          <div id="totalTokMainVal" class="metric-value">-</div>
+          <div id="totalTokSubVal" class="metric-sub">-</div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="section-title">
+            <span id="activityTitle">每日 / 每周活动</span>
+            <div class="seg-group">
+              <button id="periodDayBtn" class="seg-btn active" data-period="day" type="button">每日</button>
+              <button id="periodWeekBtn" class="seg-btn" data-period="week" type="button">每周</button>
+              <button id="periodMonthBtn" class="seg-btn" data-period="month" type="button">每月</button>
+            </div>
+            <div class="seg-group">
+              <button id="metricCostBtn" class="seg-btn active" data-metric="cost" type="button">按价</button>
+              <button id="metricTokensBtn" class="seg-btn" data-metric="tokens" type="button">按量</button>
+            </div>
+          </div>
+
+          <div class="heat-wrap">
+            <div id="calendarView" class="cal-grid-outer">
+              <div class="cal-left-col">
+                <div class="cal-months-spacer"></div>
+                <div id="calWeekdays" class="cal-weekdays"></div>
+              </div>
+              <div class="cal-right-col">
+                <div id="calMonths" class="cal-months"></div>
+                <div id="calendarCells" class="cal-cells"></div>
+              </div>
+            </div>
+
+            <div id="tileHeatView" class="heat-tiles" style="display:none;"></div>
+
+            <div class="cal-footer">
+              <span id="heatDetail" class="mono">-</span>
+              <span class="cal-legend">
+                <span id="legendLess">少</span>
+                <span class="cal-legend-box lvl-0"></span>
+                <span class="cal-legend-box lvl-1"></span>
+                <span class="cal-legend-box lvl-2"></span>
+                <span class="cal-legend-box lvl-3"></span>
+                <span class="cal-legend-box lvl-4"></span>
+                <span id="legendMore">多</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-title"><span id="convTitle">对话消耗统计</span></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th id="convColName">对话名称</th>
+                  <th id="convColCalls">调用次数</th>
+                  <th id="convColAvg">单次均价</th>
+                  <th id="convColTotal">对话累计</th>
+                </tr>
+              </thead>
+              <tbody id="convTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="detailsCard" class="card" style="display:none;">
+        <div class="section-title">
+          <span id="detailsTitle">单次调用与计价明细</span>
+          <span id="debugHint" class="toast"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th id="colTime">时间</th>
+                <th id="colConv">对话</th>
+                <th id="colTask">任务名</th>
+                <th id="colModel">模型</th>
+                <th id="colStatus">状态</th>
+                <th id="colTokens">总 Token</th>
+                <th id="colPrice">单次价格</th>
+                <th id="colDuration">耗时</th>
+              </tr>
+            </thead>
+            <tbody id="recentTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="section-title">
+          <span id="modelsTitle">模型管理</span>
+          <span id="providerToast" class="toast"></span>
+        </div>
+        <div id="modelGrid" class="model-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">
+          <span id="policyTitle">策略配置</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="policyToast" class="toast"></span>
+            <button id="openCustomPolicyBtn" class="btn sm" type="button">自定义</button>
+          </div>
+        </div>
+        <div id="presetGrid" class="preset-grid" style="margin-bottom:0;"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 独立「自定义策略配置」模态界面 -->
+  <div id="policyModalBackdrop" class="modal-backdrop">
+    <div class="modal-dialog" role="dialog" aria-modal="true" style="max-width:560px;">
+      <div class="modal-header">
+        <h2 id="policyModalTitle" class="modal-title">自定义策略配置</h2>
+        <button id="policyModalCloseBtn" class="btn sm" type="button">关闭</button>
+      </div>
+
+      <div class="switches-row">
+        <label class="toggle-inline"><input id="autoDelegateInput" type="checkbox" /><span id="switchAutoText">允许主代理自主判断委派 (`allow_auto_delegate`)</span></label>
+      </div>
+
+      <div class="form-grid">
+        <div class="field"><label id="lblMinLines" for="minLinesInput">-</label><input id="minLinesInput" type="number" min="1" max="10000" /></div>
+        <div class="field"><label id="lblMinFiles" for="minFilesInput">-</label><input id="minFilesInput" type="number" min="1" max="1000" /></div>
+        <div class="field"><label id="lblMinSteps" for="minStepsInput">-</label><input id="minStepsInput" type="number" min="1" max="500" /></div>
+        <div class="field"><label id="lblMaxTurns" for="maxTurnsInput">-</label><input id="maxTurnsInput" type="number" min="1" max="100" /></div>
+        <div class="field"><label id="lblContextLoad" for="contextLoadInput">-</label><input id="contextLoadInput" type="number" min="0" max="100" step="5" /></div>
+        <div class="field"><label id="lblDailyCalls" for="dailyCallLimitInput">-</label><input id="dailyCallLimitInput" type="number" min="0" max="100000" /></div>
+        <div class="field field-wide">
+          <label id="lblDailyQuota" for="dailyQuotaInput">-</label>
+          <div class="input-addon-group">
+            <input id="dailyQuotaInput" type="number" min="0" max="1000000000" />
+            <button id="dailyQuotaModeBtn" class="btn quota-mode-btn" type="button">按 Token</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modes-row">
+        <span style="display:inline-flex;align-items:center;gap:6px;">
+          <span id="lblAllowedModes" style="color:var(--text-secondary);">-</span>
+          <button id="modesHelpToggleBtn" class="btn icon-btn" type="button" style="width:20px;height:20px;font-size:11px;border-radius:999px;" title="查看权限模式说明" aria-label="Permission modes help">?</button>
+        </span>
+        <label class="toggle-inline"><input class="mode-cb" type="checkbox" value="read-only" /><span>read-only</span></label>
+        <label class="toggle-inline"><input class="mode-cb" type="checkbox" value="workspace-write" /><span>workspace-write</span></label>
+        <label class="toggle-inline"><input class="mode-cb" type="checkbox" value="danger-full-access" /><span>danger-full-access</span></label>
+      </div>
+      <div id="modesHelpBox" class="modes-help-box">
+        <div id="modeReadOnlyDesc"></div>
+        <div id="modeWorkspaceWriteDesc"></div>
+        <div id="modeDangerFullDesc"></div>
+      </div>
+
+      <div id="policyModalToast" class="toast"></div>
+
+      <div class="footer-bar">
+        <div style="display:flex;gap:8px;margin-left:auto;">
+          <button id="policyModalCancelBtn" class="btn" type="button">取消</button>
+          <button id="savePolicyBtn" class="btn primary" type="button">保存策略</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 独立「设置」模态界面 -->
+  <div id="settingsModalBackdrop" class="modal-backdrop">
+    <div class="modal-dialog" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="settingsModalTitle" class="modal-title">设置</h2>
+        <button id="settingsModalCloseBtn" class="btn sm" type="button">关闭</button>
+      </div>
+
+      <div class="form-stack">
+        <div class="setting-box">
+          <label class="toggle-inline">
+            <input id="settingPluginEnabledInput" type="checkbox" />
+            <span id="lblPluginSwitch" style="font-weight:600;color:var(--text-primary);">插件开关</span>
+          </label>
+          <div id="lblPluginSwitchHint" class="metric-sub" style="margin:0;"></div>
+        </div>
+
+        <div class="field">
+          <label id="lblLanguage" for="settingLangSelect">界面语言</label>
+          <select id="settingLangSelect">
+            <option value="zh-CN">简体中文 (zh-CN)</option>
+            <option value="zh-TW">繁體中文 (zh-TW)</option>
+            <option value="en-US">English (en-US)</option>
+          </select>
+        </div>
+
+        <div class="setting-box">
+          <label class="toggle-inline">
+            <input id="settingAutoRefreshInput" type="checkbox" />
+            <span id="lblAutoRefresh">启用自动刷新</span>
+          </label>
+          <div class="field">
+            <label id="lblRefreshSec" for="settingRefreshSecInput">自动刷新间隔（秒，5–300）</label>
+            <input id="settingRefreshSecInput" type="number" min="5" max="300" />
+          </div>
+          <label class="toggle-inline">
+            <input id="settingShowDetailsInput" type="checkbox" />
+            <span id="lblShowDetails">启用单次调用明细查看</span>
+          </label>
+        </div>
+
+        <div class="settings-tools-row">
+          <div class="setting-box compact">
+            <label class="toggle-inline">
+              <input id="settingDebugModeInput" type="checkbox" />
+              <span id="lblDebugMode" style="font-weight:600;color:var(--text-primary);">DEBUG 日志</span>
+            </label>
+            <button id="openDebugLogBtn" class="btn sm" type="button">打开日志</button>
+          </div>
+
+          <div class="setting-box compact">
+            <span id="lblConfigFile" style="font-weight:600;font-size:12px;">配置文件</span>
+            <button id="openConfigBtn" class="btn sm" type="button">打开配置</button>
+          </div>
+
+          <div class="setting-box compact">
+            <span id="lblEnvTest" style="font-weight:600;font-size:12px;">环境测试</span>
+            <button id="runEnvTestBtn" class="btn sm" type="button">运行测试</button>
+          </div>
+        </div>
+        <div id="envTestResult" class="toast" style="min-height:16px;"></div>
+      </div>
+
+      <div id="settingsModalToast" class="toast"></div>
+
+      <div class="footer-bar">
+        <div style="display:flex;gap:8px;margin-left:auto;">
+          <button id="settingsModalCancelBtn" class="btn" type="button">取消</button>
+          <button id="settingsModalSaveBtn" class="btn primary" type="button">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 独立 API 编辑 / 新增子界面 -->
+  <div id="apiModalBackdrop" class="modal-backdrop">
+    <div class="modal-dialog" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="apiModalTitle" class="modal-title">新增 API</h2>
+        <button id="apiModalCloseBtn" class="btn sm" type="button">关闭</button>
+      </div>
+
+      <div class="modal-seg">
+        <button id="modeTabPreset" class="modal-seg-btn active" type="button">第三方服务商</button>
+        <button id="modeTabCustom" class="modal-seg-btn" type="button">自定义 API</button>
+      </div>
+
+      <div id="presetFormBox" class="form-stack">
+        <div class="field"><label id="lblVendor" for="presetVendorSelect">-</label><select id="presetVendorSelect"></select></div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="presetEnvBadge" class="badge">-</span>
+          <span id="presetEndpointHint" class="metric-sub" style="margin:0;"></span>
+        </div>
+        <div class="field"><label id="lblModelId" for="presetModelInput">-</label><input id="presetModelInput" /></div>
+        <div class="field"><label id="lblLabelNote" for="presetLabelInput">-</label><input id="presetLabelInput" /></div>
+        <div class="field"><label id="lblSecretKeep" for="presetSecretInput">-</label><input id="presetSecretInput" type="password" placeholder="sk-..." /></div>
+      </div>
+
+      <div id="customFormBox" class="form-stack" style="display:none;">
+        <div class="field"><label id="lblProviderId" for="customProvIdInput">-</label><input id="customProvIdInput" /></div>
+        <div class="field"><label id="lblCustomLabel" for="customLabelInput">-</label><input id="customLabelInput" /></div>
+        <div class="field"><label id="lblCustomModel" for="customModelInput">-</label><input id="customModelInput" /></div>
+        <div class="field"><label id="lblProtocol" for="customAdapterSelect">-</label><select id="customAdapterSelect"></select></div>
+        <div id="customBaseUrlField" class="field"><label id="lblBaseUrl" for="customBaseUrlInput">-</label><input id="customBaseUrlInput" placeholder="https://api.example.com/v1" /></div>
+        <div id="customCommandField" class="field" style="display:none;"><label id="lblCliCmd" for="customCommandInput">-</label><input id="customCommandInput" placeholder="workbuddy run --model {model}" /></div>
+        <div class="field"><label id="lblCustomSecret" for="customSecretInput">-</label><input id="customSecretInput" type="password" placeholder="sk-..." /></div>
+      </div>
+
+      <div id="apiModalToast" class="toast"></div>
+
+      <div class="footer-bar">
+        <button id="apiModalDeleteBtn" class="btn danger-outline" type="button" style="display:none;">删除</button>
+        <div style="display:flex;gap:8px;margin-left:auto;">
+          <button id="apiModalCancelBtn" class="btn" type="button">取消</button>
+          <button id="apiModalSaveBtn" class="btn primary" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 跨 Agent 接入帮助弹窗 -->
+  <div id="helpModalBackdrop" class="modal-backdrop">
+    <div class="modal-dialog" role="dialog" aria-modal="true" style="max-width:600px;">
+      <div class="modal-header">
+        <h2 id="helpModalTitle" class="modal-title">-</h2>
+        <button id="helpModalCloseBtn" class="btn sm" type="button">关闭</button>
+      </div>
+      <div class="toast" id="helpModalToast"></div>
+      <div id="helpHostsContainer" class="form-stack"></div>
+    </div>
+  </div>
+
+  <!-- INLINE_SCRIPT -->
+</body>
+</html>

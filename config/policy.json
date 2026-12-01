@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "allow_auto_delegate": true,
+  "intensity": "balanced",
+  "daily_limit_mode": "cost",
+  "min_lines_threshold": 80,
+  "min_files_threshold": 2,
+  "min_steps_threshold": 4,
+  "max_turns_per_task": 8,
+  "daily_token_limit": 2000000,
+  "daily_call_limit": 30,
+  "daily_cost_limit_cny": 20.0,
+  "allowed_modes": [
+    "read-only",
+    "workspace-write",
+    "danger-full-access"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "profile": "headless",
+  "default_role": "coder",
+  "default_mode": "workspace-write",
+  "timeout_sec": 300,
+  "max_chars": 2500,
+  "log_dir_name": ".zero-g-logs",
+  "state_file_name": ".zero-g-state.json"
+}

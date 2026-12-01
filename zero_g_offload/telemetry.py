@@ -1,0 +1,469 @@
+"""Global JSONL telemetry ledger with 5-dimension aggregation and cost核算."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from .config import resolve_telemetry_file
+from .pricing import calculate_cost, load_pricing
+
+
+def _empty_usage() -> dict[str, int]:
+    return {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "total_tokens": 0,
+    }
+
+
+def _normalize_usage(raw: Any) -> dict[str, int]:
+    usage = _empty_usage()
+    if not isinstance(raw, dict):
+        return usage
+    mapping = {
+        "input_tokens": ("input_tokens", "inputTokens", "prompt_tokens"),
+        "output_tokens": ("output_tokens", "outputTokens", "completion_tokens"),
+        "cache_read_tokens": ("cache_read_tokens", "cacheReadTokens", "cache_read_input_tokens"),
+        "cache_write_tokens": ("cache_write_tokens", "cacheWriteTokens", "cache_creation_input_tokens"),
+        "total_tokens": ("total_tokens", "totalTokens"),
+    }
+    for norm_key, candidates in mapping.items():
+        for cand in candidates:
+            if cand in raw and raw[cand] is not None:
+                try:
+                    usage[norm_key] = max(0, int(raw[cand]))
+                except (TypeError, ValueError):
+                    usage[norm_key] = 0
+                break
+    return usage
+
+
+def detect_conversation_meta(
+    workdir: Path,
+    explicit_id: str | None = None,
+) -> tuple[str, str]:
+    """Identify conversation_id and human-friendly label from args, env, or .conversation.json."""
+    resolved = workdir.resolve()
+    candidates = [resolved, *list(resolved.parents)[:4]]
+    discovered_id = ""
+    discovered_label = ""
+
+    for parent in candidates:
+        marker = parent / ".conversation.json"
+        if marker.is_file():
+            try:
+                meta = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(meta, dict):
+                cid = str(meta.get("conversation_id") or "").strip()
+                folder = str(meta.get("folder_name") or "").strip()
+                title = str(meta.get("current_title") or "").strip()
+                label = f"{folder} · {title}" if (folder and title) else (folder or title or cid)
+                if cid:
+                    discovered_id = cid
+                    discovered_label = label
+                    break
+
+    if explicit_id and explicit_id.strip():
+        eid = explicit_id.strip()
+        if eid == discovered_id and discovered_label:
+            return eid, discovered_label
+        return eid, eid
+
+    if discovered_id:
+        return discovered_id, discovered_label
+
+    env_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if env_cid:
+        return env_cid, env_cid
+
+    fallback_name = resolved.name or str(resolved)
+    return f"workdir:{fallback_name}", fallback_name
+
+
+def append_usage_record(
+    record: dict[str, Any],
+    telemetry_file: Path | str | None = None,
+) -> Path:
+    """Append a single invocation record to the global JSONL telemetry ledger."""
+    target = resolve_telemetry_file(telemetry_file)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now().astimezone()
+    entry = dict(record)
+    entry.setdefault("timestamp", now.isoformat(timespec="seconds"))
+    if "date" not in entry or not entry["date"]:
+        entry["date"] = str(entry["timestamp"])[:10]
+    entry.setdefault("provider_id", "deepseek-harness")
+    entry.setdefault("model", "deepseek-flash")
+    entry.setdefault("conversation_id", "default")
+    entry.setdefault("conversation_label", entry["conversation_id"])
+    entry["usage"] = _normalize_usage(entry.get("usage"))
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return target
+
+
+def load_usage_records(telemetry_file: Path | str | None = None) -> list[dict[str, Any]]:
+    """Read all valid records from the global JSONL telemetry ledger."""
+    target = resolve_telemetry_file(telemetry_file)
+    if not target.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    for line in target.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            obj["usage"] = _normalize_usage(obj.get("usage"))
+            if not obj.get("model"):
+                obj["model"] = "deepseek-flash"
+            if not obj.get("provider_id"):
+                obj["provider_id"] = "deepseek-harness"
+            if not obj.get("conversation_id"):
+                workdir_str = str(obj.get("workdir") or "")
+                if workdir_str:
+                    cid, clabel = detect_conversation_meta(Path(workdir_str))
+                    obj["conversation_id"] = cid
+                    obj["conversation_label"] = clabel
+                else:
+                    obj["conversation_id"] = "default"
+                    obj["conversation_label"] = "默认对话"
+            records.append(obj)
+    return records
+
+
+def _new_bucket(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "calls": 0,
+        "ok_calls": 0,
+        "error_calls": 0,
+        "steps": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "total_tokens": 0,
+        "estimated_saved_main_output_tokens": 0,
+        "cost_cny": 0.0,
+        "cost_usd": 0.0,
+    }
+    if extra:
+        base.update(extra)
+    return base
+
+
+def _accumulate(bucket: dict[str, Any], rec: dict[str, Any], cost_info: dict[str, Any]) -> None:
+    bucket["calls"] += 1
+    if rec.get("status") == "ok":
+        bucket["ok_calls"] += 1
+    else:
+        bucket["error_calls"] += 1
+    bucket["steps"] += int(rec.get("steps") or 0)
+    usage = rec["usage"]
+    bucket["input_tokens"] += usage["input_tokens"]
+    bucket["output_tokens"] += usage["output_tokens"]
+    bucket["cache_read_tokens"] += usage["cache_read_tokens"]
+    bucket["cache_write_tokens"] += usage["cache_write_tokens"]
+    bucket["total_tokens"] += usage["total_tokens"]
+    bucket["estimated_saved_main_output_tokens"] += int(round(usage["output_tokens"] * 0.85))
+    bucket["cost_cny"] = round(bucket["cost_cny"] + float(cost_info["total_cost_cny"]), 6)
+    bucket["cost_usd"] = round(bucket["cost_usd"] + float(cost_info["total_cost_usd"]), 6)
+
+
+def _iso_week_key(dt: date) -> str:
+    iso = dt.isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
+def _month_keys(today_dt: date, count: int = 12) -> list[str]:
+    keys: list[str] = []
+    year, month = today_dt.year, today_dt.month
+    for _ in range(count):
+        keys.append(f"{year:04d}-{month:02d}")
+        month -= 1
+        if month == 0:
+            month = 12
+            year -= 1
+    keys.reverse()
+    return keys
+
+
+def _week_keys(today_dt: date, count: int = 8) -> list[str]:
+    keys: list[str] = []
+    for offset in range(count - 1, -1, -1):
+        keys.append(_iso_week_key(today_dt - timedelta(weeks=offset)))
+    return keys
+
+
+def summarize_usage(
+    records: list[dict[str, Any]],
+    *,
+    pricing_cfg: dict[str, Any] | None = None,
+    today: str | None = None,
+    recent_limit: int = 25,
+) -> dict[str, Any]:
+    """Aggregate usage and costs by conversation, day, week, month, provider, and all-time."""
+    cfg = pricing_cfg or load_pricing()
+    now_local = datetime.now().astimezone()
+    today_str = today or now_local.strftime("%Y-%m-%d")
+    today_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
+    this_week_key = _iso_week_key(today_dt)
+    this_month_key = today_str[:7]
+
+    this_monday = today_dt - timedelta(days=today_dt.weekday())
+    calendar_start = this_monday - timedelta(weeks=11)
+    day_dates = [calendar_start + timedelta(days=offset) for offset in range(84)]
+    day_keys = [dt.isoformat() for dt in day_dates]
+    week_ranges: list[tuple[str, str, str]] = []
+    for offset in range(7, -1, -1):
+        wk_mon = this_monday - timedelta(weeks=offset)
+        wk_sun = wk_mon + timedelta(days=6)
+        week_ranges.append((_iso_week_key(wk_mon), wk_mon.isoformat(), wk_sun.isoformat()))
+    week_keys = [w[0] for w in week_ranges]
+    month_keys = _month_keys(today_dt, 12)
+
+    today_bucket = _new_bucket({"date": today_str})
+    week_bucket = _new_bucket({"week": this_week_key})
+    month_bucket = _new_bucket({"month": this_month_key})
+    all_time_bucket = _new_bucket()
+
+    by_day_map = {
+        dt.isoformat(): _new_bucket(
+            {
+                "label": dt.isoformat(),
+                "date": dt.isoformat(),
+                "weekday": dt.weekday(),
+                "future": dt > today_dt,
+            }
+        )
+        for dt in day_dates
+    }
+    by_week_map = {
+        wk: _new_bucket({"label": wk, "week": wk, "start_date": sd, "end_date": ed})
+        for wk, sd, ed in week_ranges
+    }
+    by_month_map = {k: _new_bucket({"label": k, "month": k}) for k in month_keys}
+    by_conv_map: dict[str, dict[str, Any]] = {}
+    by_provider_map: dict[str, dict[str, Any]] = {}
+
+    enriched_records: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for rec in records:
+        model = str(rec.get("model") or "deepseek-flash")
+        cost_info = calculate_cost(rec["usage"], model=model, pricing_cfg=cfg)
+        enriched_records.append((rec, cost_info))
+
+        _accumulate(all_time_bucket, rec, cost_info)
+
+        rec_date_str = str(rec.get("date") or str(rec.get("timestamp", ""))[:10])
+        try:
+            rec_dt = datetime.strptime(rec_date_str, "%Y-%m-%d").date()
+        except ValueError:
+            rec_dt = None
+
+        if rec_date_str == today_str:
+            _accumulate(today_bucket, rec, cost_info)
+        if rec_dt is not None:
+            rec_week = _iso_week_key(rec_dt)
+            if rec_week == this_week_key:
+                _accumulate(week_bucket, rec, cost_info)
+            if rec_week in by_week_map:
+                _accumulate(by_week_map[rec_week], rec, cost_info)
+
+        rec_month = rec_date_str[:7]
+        if rec_month == this_month_key:
+            _accumulate(month_bucket, rec, cost_info)
+        if rec_date_str in by_day_map:
+            _accumulate(by_day_map[rec_date_str], rec, cost_info)
+        if rec_month in by_month_map:
+            _accumulate(by_month_map[rec_month], rec, cost_info)
+
+        cid = str(rec.get("conversation_id") or "default")
+        clabel = str(rec.get("conversation_label") or cid)
+        conv_bucket = by_conv_map.setdefault(
+            cid,
+            _new_bucket(
+                {
+                    "conversation_id": cid,
+                    "conversation_label": clabel,
+                    "last_used_at": "",
+                }
+            ),
+        )
+        _accumulate(conv_bucket, rec, cost_info)
+        ts = str(rec.get("timestamp") or "")
+        if ts > conv_bucket["last_used_at"]:
+            conv_bucket["last_used_at"] = ts
+            conv_bucket["conversation_label"] = clabel
+
+        pid = str(rec.get("provider_id") or "deepseek-harness")
+        prov_key = f"{pid}::{model}"
+        prov_bucket = by_provider_map.setdefault(
+            prov_key,
+            _new_bucket({"provider_id": pid, "model": model}),
+        )
+        _accumulate(prov_bucket, rec, cost_info)
+
+    by_conversation = []
+    for item in by_conv_map.values():
+        calls = max(1, item["calls"])
+        item["avg_cost_cny"] = round(item["cost_cny"] / calls, 6)
+        item["avg_cost_usd"] = round(item["cost_usd"] / calls, 6)
+        by_conversation.append(item)
+    by_conversation.sort(key=lambda x: x["last_used_at"], reverse=True)
+
+    by_provider = sorted(
+        by_provider_map.values(),
+        key=lambda x: x["cost_cny"],
+        reverse=True,
+    )
+
+    recent_items: list[dict[str, Any]] = []
+    if recent_limit > 0:
+        for rec, cost_info in reversed(enriched_records[-recent_limit:]):
+            recent_items.append(
+                {
+                    "timestamp": rec.get("timestamp", ""),
+                    "date": rec.get("date", ""),
+                    "conversation_id": rec.get("conversation_id", "default"),
+                    "conversation_label": rec.get("conversation_label", "默认对话"),
+                    "task_name": rec.get("task_name") or "-",
+                    "provider_id": rec.get("provider_id") or "deepseek-harness",
+                    "model": rec.get("model") or "deepseek-flash",
+                    "role": rec.get("role") or "coder",
+                    "mode": rec.get("mode") or "workspace-write",
+                    "status": rec.get("status") or "unknown",
+                    "steps": int(rec.get("steps") or 0),
+                    "duration_sec": float(rec.get("duration_sec") or 0.0),
+                    "session_id": rec.get("session_id"),
+                    "workdir": rec.get("workdir", ""),
+                    "usage": rec["usage"],
+                    "cost": cost_info,
+                    "log_file": rec.get("log_file", ""),
+                }
+            )
+
+    return {
+        "display_currency": cfg.get("display_currency", "CNY"),
+        "usd_to_cny": cfg.get("usd_to_cny", 7.25),
+        "today": today_bucket,
+        "this_week": week_bucket,
+        "this_month": month_bucket,
+        "all_time": all_time_bucket,
+        "by_conversation": by_conversation,
+        "by_day": [by_day_map[k] for k in day_keys],
+        "by_week": [by_week_map[k] for k in week_keys],
+        "by_month": [by_month_map[k] for k in month_keys],
+        "by_provider": by_provider,
+        "recent": recent_items,
+    }
+
+
+def import_from_dsh_logs(
+    logs_dir: Path,
+    telemetry_file: Path | str | None = None,
+) -> int:
+    """One-time helper to import historical .jsonl logs into the global ledger without duplicates."""
+    if not logs_dir.is_dir():
+        return 0
+
+    existing = load_usage_records(telemetry_file)
+    seen_logs = {str(item.get("log_file", "")) for item in existing if item.get("log_file")}
+    imported = 0
+
+    for log_path in sorted(logs_dir.glob("dsh_*.jsonl")):
+        resolved_log = str(log_path.resolve())
+        if resolved_log in seen_logs:
+            continue
+
+        meta: dict[str, Any] = {}
+        session_id: str | None = None
+        steps = 0
+        usage = _empty_usage()
+        status = "ok"
+        has_final = False
+
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                evt = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(evt, dict):
+                continue
+
+            evt_type = evt.get("type")
+            if evt_type == "delegate_meta":
+                meta = evt
+            elif evt_type == "session":
+                session_id = evt.get("sessionId") or session_id
+            elif evt_type == "status" and evt.get("phase") == "step_end":
+                steps += 1
+                step_usage = _normalize_usage(evt.get("usage"))
+                for k in usage:
+                    usage[k] += step_usage[k]
+            elif evt_type == "final":
+                has_final = True
+                session_id = evt.get("sessionId") or session_id
+                reason = evt.get("reason")
+                if isinstance(reason, dict) and reason.get("kind") == "error":
+                    status = "error"
+
+        if not meta and not has_final:
+            continue
+        if meta.get("exit_code") not in (None, 0):
+            status = "error"
+
+        ts = datetime.fromtimestamp(log_path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+        parts = log_path.stem.split("_")
+        if len(parts) >= 3 and len(parts[1]) == 8 and len(parts[2]) == 6:
+            try:
+                parsed_dt = datetime.strptime(f"{parts[1]}{parts[2]}", "%Y%m%d%H%M%S").astimezone()
+                ts = parsed_dt.isoformat(timespec="seconds")
+            except ValueError:
+                pass
+
+        workdir_str = str(meta.get("workdir") or "")
+        cid, clabel = (
+            detect_conversation_meta(Path(workdir_str))
+            if workdir_str
+            else ("default", "默认对话")
+        )
+
+        append_usage_record(
+            {
+                "timestamp": ts,
+                "date": ts[:10],
+                "conversation_id": cid,
+                "conversation_label": clabel,
+                "provider_id": "deepseek-harness",
+                "model": "deepseek-flash",
+                "session_id": session_id,
+                "workdir": workdir_str,
+                "task_name": meta.get("task_name") or "imported-log",
+                "role": meta.get("role") or "coder",
+                "mode": meta.get("mode") or "workspace-write",
+                "status": status,
+                "steps": steps,
+                "duration_sec": float(meta.get("duration_sec") or 0.0),
+                "usage": usage,
+                "log_file": resolved_log,
+            },
+            telemetry_file=telemetry_file,
+        )
+        seen_logs.add(resolved_log)
+        imported += 1
+
+    return imported

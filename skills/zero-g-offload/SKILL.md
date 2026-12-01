@@ -1,0 +1,45 @@
+---
+name: zero-g-offload
+description: >-
+  Lift heavy coding weight off your primary agent. Offload multi-file changes,
+  refactoring, research, and test-fix loops to customizable subagents over MCP,
+  ACP, or CLI (DeepSeek Harness, OpenAI-compatible APIs, Claude Code, Codex,
+  Ollama, or custom CLIs) with context-load-aware delegation, real-time
+  monitoring, dual-currency cost accounting, and policy controls.
+---
+
+# Zero-G Offload (`zero-g-offload`)
+
+## 1. Core Entrypoints
+
+- **Interactive Dashboard (MCP App)**: Invoke `open_dashboard` (or open **Zero-G Offload** from the sidebar / `+` menu):
+  - **KPI Cards & Currency Toggle**: Today cost/tokens with inline `CNY`/`USD` chip toggle, live ready status & active model, remaining daily quota (cost or tokens), and cumulative subagent tokens + estimated primary savings %.
+  - **Activity Monitor & Conversation Usage**: 5-dimension tracking with month-annotated calendar heatmap, `mm/dd-mm/dd` week ranges, 2-decimal pricing, and optional per-call details.
+  - **Model Management & Policy Config**: 15 verified vendor presets + custom API modal, 3 policy presets, and Custom Policy modal with `context_load_threshold_pct` and automatic Token/Cost conversion.
+  - **Settings (`⚙`)**: Plugin master switch, `zh-CN` / `zh-TW` / `en-US` language switch, auto-refresh interval, per-call detail toggle, sanitized `DEBUG` diagnostic log (`data/debug.log`), config editor, and Environment Test.
+- **ACP JSON-RPC Server (Zed / JetBrains / ACP hosts)**:
+  `$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/acp_server/server.py`
+- **Unified CLI Entrypoint**:
+  `$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py`
+
+## 2. Common CLI Commands
+
+```powershell
+# Environment, provider, and policy check
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" doctor
+
+# List providers / pricing / 5-dimension usage & cost
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" providers
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" pricing --sync
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" usage
+
+# Export MCP & ACP host configs for external agents
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" export-mcp-config --host all
+
+# Delegate & resume tasks
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" run `
+  --workdir "<workdir>" --task-name "<task-name>" --role coder --task-file "<task_spec.md>"
+
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" resume `
+  --workdir "<workdir>" --task-name "<task-name>" --task "<incremental instruction>"
+```

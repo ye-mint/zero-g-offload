@@ -1,0 +1,77 @@
+// Subagent Offloader Unified Configuration File (JSONC)
+// Safe to edit offline while the plugin is not running.
+// All fields are validated automatically on next load.
+{
+  // UI & Display Preferences
+  "ui": {
+    // Dashboard UI language: "zh-CN" (Simplified Chinese), "zh-TW" (Traditional Chinese), or "en-US" (English)
+    "language": "zh-CN",
+
+    // Primary display currency for costs: "CNY" or "USD"
+    "display_currency": "CNY",
+
+    // Enable periodic background refresh in the dashboard UI
+    "auto_refresh_enabled": true,
+
+    // Auto-refresh interval in seconds (valid range: 5 - 300)
+    "refresh_interval_sec": 15,
+
+    // Show per-call detail table at the bottom of Activity Monitor
+    // Keep false by default to minimize payload size and cache usage
+    "show_call_details": false,
+
+    // Enable DEBUG mode to write diagnostic logs to data/debug.log (secrets are auto-redacted)
+    "debug_mode": false
+  },
+
+  // Subagent Delegation Policy & Circuit Breakers
+  "policy": {
+    // Master kill switch for all subagent executions
+    "enabled": true,
+
+    // Allow the primary agent to autonomously delegate tasks based on thresholds below
+    "allow_auto_delegate": true,
+
+    // Active intensity preset: "conservative" | "balanced" | "aggressive" | "custom"
+    "intensity": "balanced",
+
+    // Active daily quota mode: "cost" (CNY cap) or "tokens" (token cap) — only the active mode is enforced
+    "daily_limit_mode": "cost",
+
+    // Primary agent context load % threshold to proactively offload tasks (0 = disabled, 1 - 100)
+    "context_load_threshold_pct": 60,
+
+    // Minimum estimated changed/added lines to trigger autonomous delegation
+    "min_lines_threshold": 80,
+
+    // Minimum number of involved files to trigger autonomous delegation
+    "min_files_threshold": 2,
+
+    // Minimum expected tool/test steps to trigger autonomous delegation
+    "min_steps_threshold": 4,
+
+    // Maximum resume turns allowed per logical task name
+    "max_turns_per_task": 8,
+
+    // Daily hard cap on total subagent tokens (0 = unlimited)
+    "daily_token_limit": 2000000,
+
+    // Daily hard cap on total subagent calls (0 = unlimited)
+    "daily_call_limit": 30,
+
+    // Daily hard cap on total subagent cost in CNY (0 = unlimited)
+    "daily_cost_limit_cny": 20.0,
+
+    // Allowed sandbox permission modes: "read-only", "workspace-write", "danger-full-access"
+    "allowed_modes": ["read-only", "workspace-write", "danger-full-access"]
+  },
+
+  // Exchange Rate & Online Pricing Sync Behavior
+  "pricing": {
+    // Fallback USD -> CNY exchange rate used when online rate fetching fails
+    "usd_to_cny_fallback": 6.7,
+
+    // Minimum hours between automatic online exchange rate refreshes (1 - 168)
+    "rate_refresh_hours": 24
+  }
+}

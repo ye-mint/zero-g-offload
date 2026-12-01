@@ -1,0 +1,498 @@
+"""API & Agent provider management, masked secret handling, and MCP host export."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from .adapters import get_adapter, list_adapter_types
+from .config import DEFAULT_CONFIG_DIR, FRAMEWORK_ROOT, resolve_env_file
+
+ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+# Verified official environment variable names and default endpoints per vendor.
+VENDOR_PRESETS: list[dict[str, str]] = [
+    {
+        "vendor": "deepseek-harness",
+        "label": "DeepSeek Harness (本地 Agent)",
+        "adapter": "dsh",
+        "default_model": "deepseek-flash",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "base_url": "",
+        "command": "",
+    },
+    {
+        "vendor": "deepseek",
+        "label": "DeepSeek 官方 API",
+        "adapter": "openai_compat",
+        "default_model": "deepseek-chat",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "base_url": "https://api.deepseek.com/v1",
+        "command": "",
+    },
+    {
+        "vendor": "openai",
+        "label": "OpenAI 官方 API",
+        "adapter": "openai_compat",
+        "default_model": "gpt-4o-mini",
+        "api_key_env": "OPENAI_API_KEY",
+        "base_url": "https://api.openai.com/v1",
+        "command": "",
+    },
+    {
+        "vendor": "anthropic-claude-code",
+        "label": "Anthropic Claude Code (CLI)",
+        "adapter": "claude_code",
+        "default_model": "claude-sonnet-4",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "base_url": "",
+        "command": "claude",
+    },
+    {
+        "vendor": "openai-codex",
+        "label": "OpenAI Codex (CLI)",
+        "adapter": "codex_cli",
+        "default_model": "o4-mini",
+        "api_key_env": "OPENAI_API_KEY",
+        "base_url": "",
+        "command": "codex",
+    },
+    {
+        "vendor": "google-gemini",
+        "label": "Google Gemini (OpenAI 兼容)",
+        "adapter": "openai_compat",
+        "default_model": "gemini-2.5-flash",
+        "api_key_env": "GEMINI_API_KEY",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "command": "",
+    },
+    {
+        "vendor": "openrouter",
+        "label": "OpenRouter",
+        "adapter": "openai_compat",
+        "default_model": "deepseek/deepseek-chat",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "base_url": "https://openrouter.ai/api/v1",
+        "command": "",
+    },
+    {
+        "vendor": "siliconflow",
+        "label": "硅基流动 SiliconFlow",
+        "adapter": "openai_compat",
+        "default_model": "deepseek-ai/DeepSeek-V3",
+        "api_key_env": "SILICONFLOW_API_KEY",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "command": "",
+    },
+    {
+        "vendor": "dashscope",
+        "label": "阿里云百炼 DashScope",
+        "adapter": "openai_compat",
+        "default_model": "qwen-plus",
+        "api_key_env": "DASHSCOPE_API_KEY",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "command": "",
+    },
+    {
+        "vendor": "moonshot",
+        "label": "月之暗面 Moonshot (Kimi)",
+        "adapter": "openai_compat",
+        "default_model": "kimi-k2-0711-preview",
+        "api_key_env": "MOONSHOT_API_KEY",
+        "base_url": "https://api.moonshot.cn/v1",
+        "command": "",
+    },
+    {
+        "vendor": "zhipu",
+        "label": "智谱 AI BigModel (GLM)",
+        "adapter": "openai_compat",
+        "default_model": "glm-4-plus",
+        "api_key_env": "ZHIPUAI_API_KEY",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "command": "",
+    },
+    {
+        "vendor": "volcengine",
+        "label": "火山引擎方舟 Ark (豆包)",
+        "adapter": "openai_compat",
+        "default_model": "doubao-1-5-pro-32k",
+        "api_key_env": "ARK_API_KEY",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "command": "",
+    },
+    {
+        "vendor": "xai",
+        "label": "xAI (Grok)",
+        "adapter": "openai_compat",
+        "default_model": "grok-3-mini",
+        "api_key_env": "XAI_API_KEY",
+        "base_url": "https://api.x.ai/v1",
+        "command": "",
+    },
+    {
+        "vendor": "groq",
+        "label": "Groq",
+        "adapter": "openai_compat",
+        "default_model": "llama-3.3-70b-versatile",
+        "api_key_env": "GROQ_API_KEY",
+        "base_url": "https://api.groq.com/openai/v1",
+        "command": "",
+    },
+    {
+        "vendor": "ollama",
+        "label": "Ollama (本地模型，无需密钥)",
+        "adapter": "openai_compat",
+        "default_model": "qwen2.5-coder:14b",
+        "api_key_env": "",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "command": "",
+    },
+]
+
+_VENDOR_MAP: dict[str, dict[str, str]] = {item["vendor"]: item for item in VENDOR_PRESETS}
+
+
+def list_vendor_presets() -> list[dict[str, str]]:
+    """Return hardcoded third-party vendor presets with verified env var bindings."""
+    return [dict(item) for item in VENDOR_PRESETS]
+
+
+def default_custom_key_env(provider_id: str) -> str:
+    """Derive a deterministic env var name for custom providers."""
+    normalized = re.sub(r"[^A-Z0-9]+", "_", provider_id.strip().upper()).strip("_")
+    return f"CUSTOM_{normalized}_API_KEY" if normalized else "CUSTOM_API_KEY"
+
+
+def resolve_providers_file(
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> Path:
+    """Resolve providers.json path from explicit arg, DSH_PROVIDERS_FILE, or config dir."""
+    if providers_file is not None:
+        return Path(providers_file).expanduser().resolve()
+    override = os.environ.get("DSH_PROVIDERS_FILE", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (config_dir or DEFAULT_CONFIG_DIR) / "providers.json"
+
+
+def _default_providers_payload() -> dict[str, Any]:
+    return {
+        "active_provider": "deepseek-harness",
+        "providers": {
+            "deepseek-harness": {
+                "label": "DeepSeek Harness (本地 Agent)",
+                "adapter": "dsh",
+                "model": "deepseek-flash",
+                "api_key_env": "DEEPSEEK_API_KEY",
+                "base_url": "",
+                "command": "",
+                "args_template": [],
+                "description": "DeepSeek Harness 本地无头子代理（支持完整读写与终端自测）",
+            }
+        },
+    }
+
+
+def load_providers(
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load providers configuration from disk."""
+    target = resolve_providers_file(config_dir=config_dir, providers_file=providers_file)
+    if not target.is_file():
+        return _default_providers_payload()
+    loaded = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("providers"), dict):
+        return _default_providers_payload()
+    return loaded
+
+
+def save_providers(
+    payload: dict[str, Any],
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist providers configuration to disk."""
+    target = resolve_providers_file(config_dir=config_dir, providers_file=providers_file)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return payload
+
+
+def get_provider(
+    provider_id: str | None = None,
+    *,
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Return (provider_id, provider_cfg) for explicit id or active_provider."""
+    data = load_providers(config_dir=config_dir, providers_file=providers_file)
+    pid = (provider_id or data.get("active_provider") or "").strip()
+    providers = data.get("providers", {})
+    if pid not in providers:
+        raise ValueError(f"未找到供应商 '{pid}'，可用: {', '.join(providers.keys())}")
+    return pid, dict(providers[pid])
+
+
+def set_active_provider(
+    provider_id: str,
+    *,
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> dict[str, Any]:
+    """Switch active_provider in providers.json."""
+    data = load_providers(config_dir=config_dir, providers_file=providers_file)
+    if provider_id not in data.get("providers", {}):
+        raise ValueError(f"未找到供应商 '{provider_id}'")
+    data["active_provider"] = provider_id
+    return save_providers(data, config_dir=config_dir, providers_file=providers_file)
+
+
+def upsert_provider(
+    provider_id: str,
+    cfg: dict[str, Any],
+    *,
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> dict[str, Any]:
+    """Create or update a provider entry with validated adapter type."""
+    pid = provider_id.strip().lower()
+    if not PROVIDER_ID_RE.match(pid):
+        raise ValueError("供应商 ID 仅允许小写字母、数字、'-' 和 '_'（1-48 字符）")
+
+    source = str(cfg.get("source") or "custom").strip()
+    if source not in ("preset", "custom"):
+        source = "custom"
+    vendor = str(cfg.get("vendor") or "").strip()
+
+    preset = _VENDOR_MAP.get(vendor) if source == "preset" else None
+    adapter_type = str(
+        cfg.get("adapter") or (preset["adapter"] if preset else "openai_compat")
+    ).strip()
+    valid_types = {item["type"] for item in list_adapter_types()}
+    if adapter_type not in valid_types:
+        raise ValueError(f"不支持的适配器类型 '{adapter_type}'")
+
+    raw_args = cfg.get("args_template") or []
+    if isinstance(raw_args, str):
+        args_list = [part for part in raw_args.split() if part]
+    elif isinstance(raw_args, list):
+        args_list = [str(item) for item in raw_args]
+    else:
+        raise ValueError("args_template 必须是字符串数组")
+
+    if preset is not None:
+        api_key_env = preset["api_key_env"]
+        base_url = str(cfg.get("base_url") or preset["base_url"]).strip()
+        command = str(cfg.get("command") or preset["command"]).strip()
+        default_model = preset["default_model"]
+    else:
+        if "api_key_env" in cfg:
+            api_key_env = str(cfg.get("api_key_env") or "").strip().upper()
+        else:
+            api_key_env = default_custom_key_env(pid)
+        base_url = str(cfg.get("base_url") or "").strip()
+        command = str(cfg.get("command") or "").strip()
+        default_model = "deepseek-chat"
+
+    clean_entry = {
+        "label": str(cfg.get("label") or (preset["label"] if preset else pid)).strip(),
+        "adapter": adapter_type,
+        "model": str(cfg.get("model") or default_model).strip(),
+        "api_key_env": api_key_env,
+        "base_url": base_url,
+        "command": command,
+        "args_template": args_list,
+        "source": source,
+        "vendor": vendor,
+        "description": str(cfg.get("description") or "").strip(),
+    }
+    if clean_entry["api_key_env"] and not ENV_KEY_RE.match(clean_entry["api_key_env"]):
+        raise ValueError("api_key_env 必须是合法的大写环境变量名（如 OPENAI_API_KEY）")
+
+    data = load_providers(config_dir=config_dir, providers_file=providers_file)
+    data.setdefault("providers", {})[pid] = clean_entry
+    if not data.get("active_provider"):
+        data["active_provider"] = pid
+    return save_providers(data, config_dir=config_dir, providers_file=providers_file)
+
+
+def delete_provider(
+    provider_id: str,
+    *,
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> dict[str, Any]:
+    """Delete a non-active provider entry."""
+    data = load_providers(config_dir=config_dir, providers_file=providers_file)
+    providers = data.get("providers", {})
+    if provider_id not in providers:
+        raise ValueError(f"未找到供应商 '{provider_id}'")
+    if data.get("active_provider") == provider_id:
+        raise ValueError("不能删除当前正在激活的供应商，请先切换到其他供应商")
+    if len(providers) <= 1:
+        raise ValueError("至少需要保留一个供应商配置")
+    del providers[provider_id]
+    return save_providers(data, config_dir=config_dir, providers_file=providers_file)
+
+
+def mask_secret(value: str) -> str:
+    """Return a masked preview of an API key, never exposing the full secret."""
+    clean = value.strip()
+    if not clean:
+        return ""
+    if len(clean) <= 8:
+        return "*" * len(clean)
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def set_env_secret(
+    key: str,
+    value: str,
+    *,
+    env_file: Path | str | None = None,
+) -> Path:
+    """Safely update or append KEY=VALUE in .env while preserving comments and other keys."""
+    clean_key = key.strip()
+    if not ENV_KEY_RE.match(clean_key):
+        raise ValueError(f"非法环境变量名: {clean_key}")
+    clean_val = value.strip().replace("\r", "").replace("\n", "")
+    target = resolve_env_file(env_file)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    lines: list[str] = []
+    if target.is_file():
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k == clean_key:
+                new_lines.append(f"{clean_key}={clean_val}")
+                updated = True
+                continue
+        new_lines.append(line)
+
+    if not updated:
+        new_lines.append(f"{clean_key}={clean_val}")
+
+    target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return target
+
+
+def list_providers_with_status(
+    env: dict[str, str],
+    *,
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Return (active_provider_id, enriched_provider_list) with masked keys & health."""
+    data = load_providers(config_dir=config_dir, providers_file=providers_file)
+    active = str(data.get("active_provider") or "")
+    items: list[dict[str, Any]] = []
+
+    for pid, cfg in data.get("providers", {}).items():
+        adapter_type = str(cfg.get("adapter") or "dsh")
+        try:
+            health = get_adapter(adapter_type).check_health(cfg, env)
+        except Exception as exc:  # noqa: BLE001
+            health = {"ready": False, "error": str(exc)}
+
+        key_env = str(cfg.get("api_key_env") or "").strip()
+        secret_val = env.get(key_env, "").strip() if key_env else ""
+        items.append(
+            {
+                "id": pid,
+                "active": pid == active,
+                **cfg,
+                "api_key_configured": bool(secret_val) if key_env else True,
+                "api_key_masked": mask_secret(secret_val) if secret_val else "",
+                "health": health,
+            }
+        )
+    return active, items
+
+
+def build_mcp_client_configs() -> dict[str, Any]:
+    """Generate ready-to-copy MCP and ACP client snippets for external host agents."""
+    server_script = str((FRAMEWORK_ROOT / "mcp_server" / "server.py").resolve())
+    acp_script = str((FRAMEWORK_ROOT / "acp_server" / "server.py").resolve())
+    delegate_script = str((FRAMEWORK_ROOT / "scripts" / "zero_g_offload.py").resolve())
+    python_exe = sys.executable
+
+    standard_mcp_entry = {
+        "command": python_exe,
+        "args": [server_script],
+    }
+
+    return {
+        "server_script": server_script,
+        "acp_script": acp_script,
+        "delegate_script": delegate_script,
+        "hosts": {
+            "antigravity": {
+                "title": "Antigravity (已内置激活)",
+                "note": "通过插件 mcp_config.json 自动挂载为 zero-g-offload_monitor。",
+                "config": {
+                    "mcpServers": {
+                        "monitor": {
+                            "command": "python",
+                            "args": ["${PLUGIN_ROOT}/mcp_server/server.py"],
+                        }
+                    }
+                },
+            },
+            "claude-code": {
+                "title": "Claude Code (.mcp.json)",
+                "note": "放入项目根目录 .mcp.json 或 ~/.claude.json 的 mcpServers 中即可共用监控与调度能力。",
+                "config": {
+                    "mcpServers": {
+                        "zero-g-offload": standard_mcp_entry,
+                    }
+                },
+            },
+            "codex": {
+                "title": "OpenAI Codex (~/.codex/config.toml)",
+                "note": "在 Codex 配置中添加以下 TOML 段即可接入同一 MCP 服务。",
+                "toml": (
+                    '[mcp_servers.zero_g_offload]\n'
+                    f'command = "{python_exe.replace(chr(92), "/")}"\n'
+                    f'args = ["{server_script.replace(chr(92), "/")}"]\n'
+                ),
+            },
+            "acp": {
+                "title": "Agent Client Protocol (ACP · JSON-RPC 2.0 stdio)",
+                "note": "兼容 Zed / JetBrains 等支持 ACP 协议的编辑器与客户端，直接通过 stdio JSON-RPC 2.0 调度任务并查询配额。",
+                "config": {
+                    "agent_servers": {
+                        "zero-g-offload": {
+                            "command": python_exe,
+                            "args": [acp_script],
+                        }
+                    }
+                },
+            },
+            "harness-workbuddy": {
+                "title": "DeepSeek Harness / WorkBuddy / 通用 MCP 客户端",
+                "note": "支持标准 MCP stdio 协议的任意客户端均可直接使用下列 JSON，或直接调用统一 CLI。",
+                "config": {
+                    "mcpServers": {
+                        "zero-g-offload": standard_mcp_entry,
+                    }
+                },
+                "cli_example": f'"{python_exe}" "{delegate_script}" run --provider deepseek-harness --workdir "." --task "..."',
+            },
+        },
+    }

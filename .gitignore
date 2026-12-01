@@ -1,0 +1,19 @@
+# Secrets & local runtime state (never commit API keys or personal logs)
+.env
+.env.*
+!.env.example
+*.log
+
+# Local telemetry & runtime data
+data/
+.zero-g-state.json
+.zero-g-logs/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Node dependencies (ui/dist/dashboard.html is prebuilt & self-contained)
+ui/node_modules/

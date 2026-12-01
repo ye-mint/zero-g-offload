@@ -1,0 +1,12 @@
+{
+  "name": "dsh-subagent-ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "latest"
+  },
+  "devDependencies": {
+    "esbuild": "latest"
+  }
+}
