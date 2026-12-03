@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..runner import truncate_text
-from .base import ExecutionRequest, ExecutionResult, SubagentAdapter, TokenUsage
+from .base import ExecutionRequest, ExecutionResult, SubagentAdapter, TokenUsage, build_primary_agent_tip
 
 
 def _extract_openai_usage(raw_usage: Any) -> TokenUsage:
@@ -91,8 +91,14 @@ class OpenAICompatAdapter(SubagentAdapter):
         exit_code = 0
         resp_obj: dict[str, Any] = {}
 
+        effective_timeout = (
+            min(t for t in (request.timeout, request.idle_timeout) if t > 0)
+            if (request.timeout > 0 or request.idle_timeout > 0)
+            else 300
+        )
+        limit_type: str | None = None
         try:
-            with urllib.request.urlopen(req, timeout=request.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
                 raw_resp = resp.read().decode("utf-8", errors="replace")
                 resp_obj = json.loads(raw_resp)
         except urllib.error.HTTPError as exc:
@@ -101,16 +107,29 @@ class OpenAICompatAdapter(SubagentAdapter):
             raw_resp = exc.read().decode("utf-8", errors="replace")
             error_code = f"HTTP_{exc.code}"
             error_message = f"HTTP {exc.code}: {raw_resp[:300]}"
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                status = "timeout"
+                exit_code = -1
+                error_code = "SUBAGENT_TIMEOUT"
+                limit_type = "max_call_duration_sec"
+                error_message = f"模型 HTTP 请求超时（>{effective_timeout}s）"
+            else:
+                status = "error"
+                exit_code = 1
+                error_code = "SUBAGENT_UNREACHABLE"
+                error_message = f"模型服务端无法连接 ({endpoint}): {exc.reason}"
         except TimeoutError:
             status = "timeout"
             exit_code = -1
-            error_code = "TIMEOUT"
-            error_message = f"请求超时（>{request.timeout}s）"
+            error_code = "SUBAGENT_TIMEOUT"
+            limit_type = "max_call_duration_sec"
+            error_message = f"模型 HTTP 请求超时（>{effective_timeout}s）"
         except Exception as exc:  # noqa: BLE001
             status = "error"
             exit_code = 1
-            error_code = "NETWORK_ERROR"
-            error_message = str(exc)
+            error_code = "SUBAGENT_UNREACHABLE"
+            error_message = f"模型调用失败: {exc}"
 
         duration_sec = round(time.monotonic() - started, 2)
         usage = _extract_openai_usage(resp_obj.get("usage"))
@@ -153,9 +172,16 @@ class OpenAICompatAdapter(SubagentAdapter):
             steps=1,
             usage=usage,
             final_message=truncate_text(final_text, request.max_chars, log_path),
+            full_final_message=final_text,
             log_file=str(log_path),
             error_code=error_code,
             error_message=error_message,
+            limit_type=limit_type,
+            primary_agent_tip=(
+                build_primary_agent_tip(error_code or "SUBAGENT_ERROR", error_message or "", limit_type=limit_type)
+                if status != "ok"
+                else None
+            ),
         )
 
     def check_health(

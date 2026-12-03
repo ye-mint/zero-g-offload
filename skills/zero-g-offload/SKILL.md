@@ -36,10 +36,18 @@ python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_of
 # Export MCP & ACP host configs for external agents
 python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" export-mcp-config --host all
 
-# Delegate & resume tasks
+# Delegate & resume tasks (always prefer --output-file / --save-message-to instead of shell redirection)
+# Keep each subagent task focused on 3-5 files / <=15 steps; independent modules can run in parallel.
 python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" run `
-  --workdir "<workdir>" --task-name "<task-name>" --role coder --task-file "<task_spec.md>"
+  --workdir "<workdir>" --task-name "<task-name>" --role coder --task-file "<task_spec.md>" `
+  --log-dir "<conv_logs_dir>" --output-file "<result.json>" --save-message-to "<summary.md>" --progress
+
+# Read-only research keeps <source_repo> 100% clean (state & logs go to --log-dir or plugin data dir)
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" run `
+  --workdir "<source_repo>" --task-name "<research-task>" --role researcher --mode read-only `
+  --log-dir "<conv_logs_dir>" --task-file "<research_spec.md>" --save-message-to "<spec.md>"
 
 python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" resume `
-  --workdir "<workdir>" --task-name "<task-name>" --task "<incremental instruction>"
+  --workdir "<workdir>" --task-name "<task-name>" --log-dir "<conv_logs_dir>" `
+  --task "<incremental instruction>" --output-file "<resume_result.json>"
 ```

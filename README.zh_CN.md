@@ -9,6 +9,18 @@ Zero-G Offload 是一款由规则与策略驱动的子代理卸载引擎、上�
 [![UI Languages](https://img.shields.io/badge/i18n-zh--CN%20%7C%20zh--TW%20%7C%20en--US-10b981)](#交互式控制面板)
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](LICENSE)
 
+<p align="center">
+  <img src="assets/dashboard-overview.png" alt="Zero-G Offload 控制面板总览" width="880" />
+  <br />
+  <sub><b>图 1：</b>统一控制面板 —— 实时费用/额度 KPI 卡、活动热力图、对话消耗统计、模型管理与三档策略预设。</sub>
+</p>
+
+<p align="center">
+  <img src="assets/custom-policy-modal.png" alt="Zero-G Offload 自定义策略配置弹窗" width="520" />
+  <br />
+  <sub><b>图 2：</b>自定义策略配置 —— 「允许主代理自主判断 / 自定义阈值委派」互斥切换、超时与空闲熔断设置，以及四选一权限控制。</sub>
+</p>
+
 ---
 
 ## 它解决什么问题（为何是主动路由，而非强行劫持）
@@ -140,7 +152,7 @@ python scripts/zero_g_offload.py export-mcp-config --host all
 
 - **顶部 4 格对齐指标卡**：今日费用/用量（右上角集成 `CNY` / `USD` 单击切换按钮）、当前状态与激活模型（未配置时显示 `未配置 API`）、剩余设定额度（随当前生效限额模式动态计算）、累计消耗子代理 Token 与预计节省主代理 Token 百分比。
 - **统一热力图与对话统计**：每日视图顶部标注跨月月份、每周视图展示 `mm/dd-mm/dd` 日期区间、每月视图展示 `yy/mm` 方块，金额统一精确到小数点后两位。
-- **模型管理与自定义策略弹窗**：支持 15 家预设或自定义 OpenAI 兼容 / 外部 CLI 接入；策略卡片精简呈现三档预设，点击「自定义」可调整 `context_load_threshold_pct`、权限模式说明及自动换算每日限额。
+- **模型管理与自定义策略弹窗**：支持 15 家预设或自定义 OpenAI 兼容 / 外部 CLI 接入；策略卡片精简呈现三档预设，点击「自定义」可在 **主代理自主判断** 与 **自定义阈值委派** 间互斥切换，配置调用时长/无输出空闲熔断、四选一权限控制及自动换算每日限额。
 - **精简设置面板（`⚙`）**：集中管理插件开关、简/繁/英三语切换、自动刷新周期、单次明细开关，以及并排单行 **DEBUG 日志 / 配置文件 / 环境测试** 工具栏。
 
 ---

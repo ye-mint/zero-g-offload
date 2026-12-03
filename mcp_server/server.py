@@ -116,15 +116,83 @@ def assemble_dashboard_state(
     }
 
 
-def _summary_text(state: dict[str, Any], prefix: str = "Zero-G Offload") -> str:
+_INTENSITY_LABELS: dict[str, dict[str, str]] = {
+    "zh-CN": {"conservative": "保守", "balanced": "均衡", "aggressive": "激进", "custom": "自定义"},
+    "zh-TW": {"conservative": "保守", "balanced": "均衡", "aggressive": "激進", "custom": "自訂"},
+    "en-US": {"conservative": "Conservative", "balanced": "Balanced", "aggressive": "Aggressive", "custom": "Custom"},
+}
+
+_SUMMARY_PREFIXES: dict[str, dict[str, str]] = {
+    "zh-CN": {
+        "dashboard": "Zero-G Offload",
+        "Settings saved": "设置已保存",
+        "Preset applied": "已切换为「{preset}」策略",
+        "Policy updated": "策略已保存并生效",
+        "Provider switched": "已切换激活模型",
+        "Provider saved": "已保存模型 {provider_id}",
+        "Provider deleted": "已删除模型 {provider_id}",
+        "Pricing updated": "计价配置已更新",
+        "Currency switched": "已切换显示币种",
+        "Online pricing synced": "已同步实时汇率与模型定价",
+        "Environment test finished": "环境自检完成",
+    },
+    "zh-TW": {
+        "dashboard": "Zero-G Offload",
+        "Settings saved": "設定已儲存",
+        "Preset applied": "已切換為「{preset}」策略",
+        "Policy updated": "策略已儲存並生效",
+        "Provider switched": "已切換啟用模型",
+        "Provider saved": "已儲存模型 {provider_id}",
+        "Provider deleted": "已刪除模型 {provider_id}",
+        "Pricing updated": "計價設定已更新",
+        "Currency switched": "已切換顯示幣別",
+        "Online pricing synced": "已同步即時匯率與模型定價",
+        "Environment test finished": "環境自檢完成",
+    },
+    "en-US": {
+        "dashboard": "Zero-G Offload",
+        "Settings saved": "Settings saved",
+        "Preset applied": "Switched to {preset} preset",
+        "Policy updated": "Policy updated",
+        "Provider switched": "Provider switched",
+        "Provider saved": "Saved provider {provider_id}",
+        "Provider deleted": "Deleted provider {provider_id}",
+        "Pricing updated": "Pricing updated",
+        "Currency switched": "Currency switched",
+        "Online pricing synced": "Online pricing synced",
+        "Environment test finished": "Environment test finished",
+    },
+}
+
+
+def _summary_text(state: dict[str, Any], prefix: str = "dashboard", **fmt_vars: Any) -> str:
     policy = state["policy"]
     today = state["usage"]["today"]
     cur = state["pricing"].get("display_currency", "CNY")
     cost = today["cost_usd"] if cur == "USD" else today["cost_cny"]
     sym = "$" if cur == "USD" else "¥"
+    lang = str(state.get("settings", {}).get("ui", {}).get("language") or "zh-CN")
+    if lang not in _INTENSITY_LABELS:
+        lang = "zh-CN"
+
+    intensity_key = str(policy.get("intensity") or "balanced")
+    preset_label = _INTENSITY_LABELS[lang].get(intensity_key, intensity_key)
+    tmpl = _SUMMARY_PREFIXES[lang].get(prefix, prefix)
+    head = tmpl.format(preset=preset_label, **fmt_vars)
+
+    if lang == "zh-CN":
+        return (
+            f"{head}：服务商={state['active_provider']}，启用={policy['enabled']}，"
+            f"策略={preset_label}，今日={today['calls']} 次 / {today['total_tokens']} tokens / {sym}{cost:.2f}。"
+        )
+    if lang == "zh-TW":
+        return (
+            f"{head}：服務商={state['active_provider']}，啟用={policy['enabled']}，"
+            f"策略={preset_label}，今日={today['calls']} 次 / {today['total_tokens']} tokens / {sym}{cost:.2f}。"
+        )
     return (
-        f"{prefix}: provider={state['active_provider']}, enabled={policy['enabled']}, "
-        f"intensity={policy['intensity']}, today={today['calls']} calls / "
+        f"{head}: provider={state['active_provider']}, enabled={policy['enabled']}, "
+        f"intensity={preset_label}, today={today['calls']} calls / "
         f"{today['total_tokens']} tokens / {sym}{cost:.2f}."
     )
 
@@ -338,7 +406,7 @@ def app_upsert_provider(
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
     state = assemble_dashboard_state()
     return CallToolResult(
-        content=[TextContent(type="text", text=f"Saved provider {provider_id}")],
+        content=[TextContent(type="text", text=_summary_text(state, "Provider saved", provider_id=provider_id))],
         structuredContent=state,
     )
 
@@ -358,7 +426,7 @@ def app_delete_provider(provider_id: str) -> CallToolResult:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
     state = assemble_dashboard_state()
     return CallToolResult(
-        content=[TextContent(type="text", text=f"Deleted provider {provider_id}")],
+        content=[TextContent(type="text", text=_summary_text(state, "Provider deleted", provider_id=provider_id))],
         structuredContent=state,
     )
 

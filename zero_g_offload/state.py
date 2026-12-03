@@ -40,6 +40,30 @@ class TaskStateStore:
         """Return all stored task records keyed by task_name."""
         return dict(self._read_raw()["tasks"])
 
+    def upsert_session(
+        self,
+        task_name: str,
+        session_id: str,
+        role: str,
+        mode: str,
+        last_log: str,
+    ) -> dict[str, Any]:
+        """Persist session_id immediately when observed so interrupted runs remain resumable."""
+        data = self._read_raw()
+        prev = data["tasks"].get(task_name, {})
+        entry = {
+            "session_id": session_id or prev.get("session_id"),
+            "role": role,
+            "mode": mode,
+            "turns": int(prev.get("turns", 0)),
+            "status": "running",
+            "last_log": last_log,
+            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        data["tasks"][task_name] = entry
+        self._write_raw(data)
+        return entry
+
     def record_run(
         self,
         task_name: str,

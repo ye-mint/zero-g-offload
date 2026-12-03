@@ -567,21 +567,6 @@
       align-items: center;
     }
 
-    .modes-help-box {
-      display: none;
-      flex-direction: column;
-      gap: 4px;
-      margin-top: -6px;
-      margin-bottom: 12px;
-      padding: 9px 12px;
-      background: var(--bg-primary);
-      border: 1px solid var(--border-primary);
-      border-radius: var(--radius-sm);
-      font-size: 11.5px;
-      color: var(--text-secondary);
-    }
-    .modes-help-box.open { display: flex; }
-
     .btn.currency-toggle {
       width: 100%;
       padding: 7px 10px;
@@ -811,17 +796,23 @@
         <button id="policyModalCloseBtn" class="btn sm" type="button">关闭</button>
       </div>
 
-      <div class="switches-row">
-        <label class="toggle-inline"><input id="autoDelegateInput" type="checkbox" /><span id="switchAutoText">允许主代理自主判断委派 (`allow_auto_delegate`)</span></label>
+      <div class="modal-seg" role="radiogroup" aria-label="Delegation mode">
+        <button id="delegateModeAutoBtn" class="modal-seg-btn" type="button">允许主代理自主判断委派</button>
+        <button id="delegateModeThresholdBtn" class="modal-seg-btn" type="button">自定义阈值委派</button>
       </div>
 
-      <div class="form-grid">
+      <div id="thresholdFieldsGroup" class="form-grid" style="display:none;">
         <div class="field"><label id="lblMinLines" for="minLinesInput">-</label><input id="minLinesInput" type="number" min="1" max="10000" /></div>
         <div class="field"><label id="lblMinFiles" for="minFilesInput">-</label><input id="minFilesInput" type="number" min="1" max="1000" /></div>
         <div class="field"><label id="lblMinSteps" for="minStepsInput">-</label><input id="minStepsInput" type="number" min="1" max="500" /></div>
-        <div class="field"><label id="lblMaxTurns" for="maxTurnsInput">-</label><input id="maxTurnsInput" type="number" min="1" max="100" /></div>
         <div class="field"><label id="lblContextLoad" for="contextLoadInput">-</label><input id="contextLoadInput" type="number" min="0" max="100" step="5" /></div>
+      </div>
+
+      <div id="hardLimitFieldsGroup" class="form-grid">
+        <div class="field"><label id="lblMaxTurns" for="maxTurnsInput">-</label><input id="maxTurnsInput" type="number" min="1" max="100" /></div>
         <div class="field"><label id="lblDailyCalls" for="dailyCallLimitInput">-</label><input id="dailyCallLimitInput" type="number" min="0" max="100000" /></div>
+        <div class="field"><label id="lblMaxDuration" for="maxDurationInput">-</label><input id="maxDurationInput" type="number" min="0" max="7200" step="30" /></div>
+        <div class="field"><label id="lblIdleTimeout" for="idleTimeoutInput">-</label><input id="idleTimeoutInput" type="number" min="0" max="1200" step="15" /></div>
         <div class="field field-wide">
           <label id="lblDailyQuota" for="dailyQuotaInput">-</label>
           <div class="input-addon-group">
@@ -832,18 +823,11 @@
       </div>
 
       <div class="modes-row">
-        <span style="display:inline-flex;align-items:center;gap:6px;">
-          <span id="lblAllowedModes" style="color:var(--text-secondary);">-</span>
-          <button id="modesHelpToggleBtn" class="btn icon-btn" type="button" style="width:20px;height:20px;font-size:11px;border-radius:999px;" title="查看权限模式说明" aria-label="Permission modes help">?</button>
-        </span>
-        <label class="toggle-inline"><input class="mode-cb" type="checkbox" value="read-only" /><span>read-only</span></label>
-        <label class="toggle-inline"><input class="mode-cb" type="checkbox" value="workspace-write" /><span>workspace-write</span></label>
-        <label class="toggle-inline"><input class="mode-cb" type="checkbox" value="danger-full-access" /><span>danger-full-access</span></label>
-      </div>
-      <div id="modesHelpBox" class="modes-help-box">
-        <div id="modeReadOnlyDesc"></div>
-        <div id="modeWorkspaceWriteDesc"></div>
-        <div id="modeDangerFullDesc"></div>
+        <span id="lblAllowedModes" style="color:var(--text-secondary);">-</span>
+        <label class="toggle-inline"><input class="mode-radio" name="permissionMode" type="radio" value="follow-primary" /><span id="lblModeFollowPrimary">随主代理设置</span></label>
+        <label class="toggle-inline"><input class="mode-radio" name="permissionMode" type="radio" value="read-only" /><span id="lblModeReadOnly">只读</span></label>
+        <label class="toggle-inline"><input class="mode-radio" name="permissionMode" type="radio" value="workspace-write" /><span id="lblModeWorkspaceWrite">仅工作区文件</span></label>
+        <label class="toggle-inline"><input class="mode-radio" name="permissionMode" type="radio" value="danger-full-access" /><span id="lblModeDangerFull">完全访问</span></label>
       </div>
 
       <div id="policyModalToast" class="toast"></div>

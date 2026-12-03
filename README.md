@@ -9,6 +9,18 @@ Zero-G Offload is a rule-governed subagent delegation engine, context-load gover
 [![UI Languages](https://img.shields.io/badge/i18n-zh--CN%20%7C%20zh--TW%20%7C%20en--US-10b981)](#interactive-dashboard)
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](LICENSE)
 
+<p align="center">
+  <img src="assets/dashboard-overview.png" alt="Zero-G Offload Control Panel Overview" width="880" />
+  <br />
+  <sub><b>Figure 1:</b> Unified Control Panel — real-time KPIs, activity heatmap, conversation cost ledger, model management, and policy presets.</sub>
+</p>
+
+<p align="center">
+  <img src="assets/custom-policy-modal.png" alt="Zero-G Offload Custom Policy Configuration" width="520" />
+  <br />
+  <sub><b>Figure 2:</b> Custom Policy Configuration — mutually exclusive Autonomous vs. Custom Thresholds toggle, duration/idle circuit breakers, and 4-option permission control.</sub>
+</p>
+
 ---
 
 ## What It Solves (Why Opt-In Offloading > Forced Hijacking)
@@ -138,7 +150,7 @@ python scripts/zero_g_offload.py export-mcp-config --host all
 
 - **4 Aligned KPI Cards**: Today's cost/tokens (with single-click `CNY` / `USD` toggle chip), live readiness + active model (`No API Configured` when unconfigured), remaining daily quota (tracks active `daily_limit_mode` + preset), and cumulative subagent tokens + estimated primary token savings %.
 - **Unified Activity Heatmaps**: Month column headers on Daily view (`Jan` / `1月`), `mm/dd-mm/dd` date ranges on Weekly view, `yy/mm` Monthly tiles, and 2-decimal pricing throughout.
-- **Model Management & Custom Policy Modal**: Activate or edit 15 verified vendor presets or custom OpenAI-compatible/CLI endpoints, plus customize thresholds (`context_load_threshold_pct`, permission mode help, and auto-converting daily caps).
+- **Model Management & Custom Policy Modal**: Activate or edit 15 verified vendor presets or custom OpenAI-compatible/CLI endpoints, switch between **Autonomous Primary Agent** and **Custom Thresholds** modes, tune call duration & idle no-output circuit breakers, and pick from 4 sandbox permission options alongside auto-converting daily caps.
 - **Compact Settings (`⚙`)**: Plugin switch, `zh-CN` / `zh-TW` / `en-US` selector, auto-refresh timer, per-call detail toggle, and a single-row toolbar for **DEBUG Log**, **Config File**, and **Environment Test**.
 
 ---

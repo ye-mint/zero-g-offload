@@ -29,7 +29,10 @@
     // Master kill switch for all subagent executions
     "enabled": true,
 
-    // Allow the primary agent to autonomously delegate tasks based on thresholds below
+    // Delegation mode: "auto" (primary agent decides) or "threshold" (custom thresholds trigger)
+    "delegation_mode": "auto",
+
+    // Allow the primary agent to autonomously delegate tasks (synced with delegation_mode == "auto")
     "allow_auto_delegate": true,
 
     // Active intensity preset: "conservative" | "balanced" | "aggressive" | "custom"
@@ -51,18 +54,27 @@
     "min_steps_threshold": 4,
 
     // Maximum resume turns allowed per logical task name
-    "max_turns_per_task": 8,
+    "max_turns_per_task": 12,
 
     // Daily hard cap on total subagent tokens (0 = unlimited)
-    "daily_token_limit": 2000000,
+    "daily_token_limit": 30000000,
 
     // Daily hard cap on total subagent calls (0 = unlimited)
-    "daily_call_limit": 30,
+    "daily_call_limit": 300,
 
     // Daily hard cap on total subagent cost in CNY (0 = unlimited)
-    "daily_cost_limit_cny": 20.0,
+    "daily_cost_limit_cny": 50.0,
 
-    // Allowed sandbox permission modes: "read-only", "workspace-write", "danger-full-access"
+    // Maximum single-call execution timeout in seconds (0 = unlimited)
+    "max_call_duration_sec": 600,
+
+    // Idle no-output timeout in seconds before aborting stalled subagents (0 = disabled)
+    "idle_timeout_sec": 180,
+
+    // Effective sandbox permission profile: "follow-primary" | "read-only" | "workspace-write" | "danger-full-access"
+    "permission_mode": "follow-primary",
+
+    // Allowed sandbox permission modes derived from permission_mode: "read-only", "workspace-write", "danger-full-access"
     "allowed_modes": ["read-only", "workspace-write", "danger-full-access"]
   },
 

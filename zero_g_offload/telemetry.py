@@ -18,6 +18,7 @@ def _empty_usage() -> dict[str, int]:
         "output_tokens": 0,
         "cache_read_tokens": 0,
         "cache_write_tokens": 0,
+        "effective_tokens": 0,
         "total_tokens": 0,
     }
 
@@ -41,22 +42,32 @@ def _normalize_usage(raw: Any) -> dict[str, int]:
                 except (TypeError, ValueError):
                     usage[norm_key] = 0
                 break
+    usage["effective_tokens"] = usage["input_tokens"] + usage["output_tokens"]
+    if usage["total_tokens"] == 0:
+        usage["total_tokens"] = (
+            usage["effective_tokens"]
+            + usage["cache_read_tokens"]
+            + usage["cache_write_tokens"]
+        )
     return usage
 
 
-def detect_conversation_meta(
-    workdir: Path,
-    explicit_id: str | None = None,
-) -> tuple[str, str]:
-    """Identify conversation_id and human-friendly label from args, env, or .conversation.json."""
-    resolved = workdir.resolve()
-    candidates = [resolved, *list(resolved.parents)[:4]]
-    discovered_id = ""
-    discovered_label = ""
-
-    for parent in candidates:
-        marker = parent / ".conversation.json"
-        if marker.is_file():
+def _discover_conversation_markers(roots: list[Path]) -> list[tuple[str, str]]:
+    """Collect (conversation_id, friendly_label) pairs by walking ancestor dirs for .conversation.json."""
+    found: list[tuple[str, str]] = []
+    seen_dirs: set[Path] = set()
+    for base in roots:
+        try:
+            resolved = base.resolve()
+        except OSError:
+            continue
+        for parent in [resolved, *list(resolved.parents)[:5]]:
+            if parent in seen_dirs:
+                continue
+            seen_dirs.add(parent)
+            marker = parent / ".conversation.json"
+            if not marker.is_file():
+                continue
             try:
                 meta = json.loads(marker.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -67,24 +78,41 @@ def detect_conversation_meta(
                 title = str(meta.get("current_title") or "").strip()
                 label = f"{folder} · {title}" if (folder and title) else (folder or title or cid)
                 if cid:
-                    discovered_id = cid
-                    discovered_label = label
-                    break
+                    found.append((cid, label))
+    return found
+
+
+def detect_conversation_meta(
+    workdir: Path,
+    explicit_id: str | None = None,
+    extra_search_dirs: list[Path] | None = None,
+) -> tuple[str, str]:
+    """Identify conversation_id and human-friendly label from args, env, or .conversation.json."""
+    search_roots: list[Path] = [workdir]
+    for extra in extra_search_dirs or []:
+        if extra:
+            search_roots.append(extra)
+    markers = _discover_conversation_markers(search_roots)
 
     if explicit_id and explicit_id.strip():
         eid = explicit_id.strip()
-        if eid == discovered_id and discovered_label:
-            return eid, discovered_label
+        for cid, label in markers:
+            if cid == eid and label:
+                return eid, label
         return eid, eid
 
-    if discovered_id:
-        return discovered_id, discovered_label
+    if markers:
+        return markers[0]
 
     env_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     if env_cid:
         return env_cid, env_cid
 
-    fallback_name = resolved.name or str(resolved)
+    try:
+        resolved = workdir.resolve()
+        fallback_name = resolved.name or str(resolved)
+    except OSError:
+        fallback_name = str(workdir)
     return f"workdir:{fallback_name}", fallback_name
 
 
@@ -132,13 +160,29 @@ def load_usage_records(telemetry_file: Path | str | None = None) -> list[dict[st
                 obj["provider_id"] = "deepseek-harness"
             if not obj.get("conversation_id"):
                 workdir_str = str(obj.get("workdir") or "")
-                if workdir_str:
-                    cid, clabel = detect_conversation_meta(Path(workdir_str))
+                log_str = str(obj.get("log_file") or "")
+                extra_dirs = [Path(log_str).parent] if log_str else []
+                if workdir_str or extra_dirs:
+                    cid, clabel = detect_conversation_meta(
+                        Path(workdir_str or "."),
+                        extra_search_dirs=extra_dirs,
+                    )
                     obj["conversation_id"] = cid
                     obj["conversation_label"] = clabel
                 else:
                     obj["conversation_id"] = "default"
                     obj["conversation_label"] = "默认对话"
+            elif obj.get("log_file") and (
+                not obj.get("conversation_label")
+                or obj.get("conversation_label") == obj.get("conversation_id")
+            ):
+                _cid, clabel = detect_conversation_meta(
+                    Path(str(obj.get("workdir") or ".")),
+                    explicit_id=str(obj.get("conversation_id") or ""),
+                    extra_search_dirs=[Path(str(obj["log_file"])).parent],
+                )
+                if clabel and clabel != obj.get("conversation_id"):
+                    obj["conversation_label"] = clabel
             records.append(obj)
     return records
 
@@ -153,6 +197,7 @@ def _new_bucket(extra: dict[str, Any] | None = None) -> dict[str, Any]:
         "output_tokens": 0,
         "cache_read_tokens": 0,
         "cache_write_tokens": 0,
+        "effective_tokens": 0,
         "total_tokens": 0,
         "estimated_saved_main_output_tokens": 0,
         "cost_cny": 0.0,
@@ -175,8 +220,10 @@ def _accumulate(bucket: dict[str, Any], rec: dict[str, Any], cost_info: dict[str
     bucket["output_tokens"] += usage["output_tokens"]
     bucket["cache_read_tokens"] += usage["cache_read_tokens"]
     bucket["cache_write_tokens"] += usage["cache_write_tokens"]
+    bucket["effective_tokens"] += usage["input_tokens"] + usage["output_tokens"]
     bucket["total_tokens"] += usage["total_tokens"]
-    bucket["estimated_saved_main_output_tokens"] += int(round(usage["output_tokens"] * 0.85))
+    if rec.get("status") == "ok":
+        bucket["estimated_saved_main_output_tokens"] += int(round(usage["output_tokens"] * 0.85))
     bucket["cost_cny"] = round(bucket["cost_cny"] + float(cost_info["total_cost_cny"]), 6)
     bucket["cost_usd"] = round(bucket["cost_usd"] + float(cost_info["total_cost_usd"]), 6)
 

@@ -12,51 +12,80 @@ FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_DIR = FRAMEWORK_ROOT / "config"
 VALID_MODES = ("read-only", "workspace-write", "danger-full-access")
 VALID_LIMIT_MODES = ("tokens", "cost")
+VALID_DELEGATION_MODES = ("auto", "threshold")
+VALID_PERMISSION_MODES = ("follow-primary", "read-only", "workspace-write", "danger-full-access")
+
+
+def _permission_mode_to_allowed_modes(permission_mode: str) -> list[str]:
+    if permission_mode == "read-only":
+        return ["read-only"]
+    if permission_mode == "workspace-write":
+        return ["read-only", "workspace-write"]
+    return ["read-only", "workspace-write", "danger-full-access"]
+
+
+def _infer_permission_mode(allowed_modes: list[str]) -> str:
+    if allowed_modes == ["read-only"]:
+        return "read-only"
+    if "danger-full-access" not in allowed_modes:
+        return "workspace-write"
+    return "follow-primary"
+
 
 POLICY_PRESETS: dict[str, dict[str, Any]] = {
     "conservative": {
         "label": "保守",
-        "description": "仅在大型改动或多轮复杂排错时委派，每日限额更严格",
+        "description": "较高门槛委派，适合轻度辅助（日限 ¥20 / 10M 有效 Token）",
+        "delegation_mode": "auto",
         "allow_auto_delegate": True,
         "context_load_threshold_pct": 75,
         "min_lines_threshold": 150,
         "min_files_threshold": 3,
         "min_steps_threshold": 6,
-        "max_turns_per_task": 5,
-        "daily_token_limit": 1000000,
-        "daily_call_limit": 15,
-        "daily_cost_limit_cny": 5.0,
+        "max_turns_per_task": 8,
+        "daily_token_limit": 10000000,
+        "daily_call_limit": 100,
+        "daily_cost_limit_cny": 20.0,
+        "max_call_duration_sec": 300,
+        "idle_timeout_sec": 120,
     },
     "balanced": {
         "label": "均衡",
-        "description": "推荐默认值：中等以上任务自主委派，兼顾省 Token 与稳健验收",
+        "description": "推荐默认值：兼顾复杂任务自主下沉与安全熔断（日限 ¥50 / 30M 有效 Token）",
+        "delegation_mode": "auto",
         "allow_auto_delegate": True,
         "context_load_threshold_pct": 60,
         "min_lines_threshold": 80,
         "min_files_threshold": 2,
         "min_steps_threshold": 4,
-        "max_turns_per_task": 8,
-        "daily_token_limit": 2000000,
-        "daily_call_limit": 30,
-        "daily_cost_limit_cny": 20.0,
+        "max_turns_per_task": 12,
+        "daily_token_limit": 30000000,
+        "daily_call_limit": 300,
+        "daily_cost_limit_cny": 50.0,
+        "max_call_duration_sec": 600,
+        "idle_timeout_sec": 180,
     },
     "aggressive": {
         "label": "激进",
-        "description": "尽可能把细化编写、调研与测试工作下沉给子代理，最大化节省主代理额度",
+        "description": "最大化下沉编码、调研与测试工作（每日额度与次数无上限）",
+        "delegation_mode": "auto",
         "allow_auto_delegate": True,
         "context_load_threshold_pct": 40,
         "min_lines_threshold": 30,
         "min_files_threshold": 1,
         "min_steps_threshold": 2,
-        "max_turns_per_task": 12,
-        "daily_token_limit": 5000000,
-        "daily_call_limit": 80,
-        "daily_cost_limit_cny": 50.0,
+        "max_turns_per_task": 20,
+        "daily_token_limit": 0,
+        "daily_call_limit": 0,
+        "daily_cost_limit_cny": 0.0,
+        "max_call_duration_sec": 900,
+        "idle_timeout_sec": 240,
     },
 }
 
 DEFAULT_POLICY: dict[str, Any] = {
     "enabled": True,
+    "delegation_mode": "auto",
     "allow_auto_delegate": True,
     "intensity": "balanced",
     "daily_limit_mode": "cost",
@@ -64,10 +93,13 @@ DEFAULT_POLICY: dict[str, Any] = {
     "min_lines_threshold": 80,
     "min_files_threshold": 2,
     "min_steps_threshold": 4,
-    "max_turns_per_task": 8,
-    "daily_token_limit": 2000000,
-    "daily_call_limit": 30,
-    "daily_cost_limit_cny": 20.0,
+    "max_turns_per_task": 12,
+    "daily_token_limit": 30000000,
+    "daily_call_limit": 300,
+    "daily_cost_limit_cny": 50.0,
+    "max_call_duration_sec": 600,
+    "idle_timeout_sec": 180,
+    "permission_mode": "follow-primary",
     "allowed_modes": list(VALID_MODES),
 }
 
@@ -241,6 +273,7 @@ def resolve_policy_file(
 
 def _detect_intensity(policy: dict[str, Any]) -> str:
     keys = (
+        "delegation_mode",
         "allow_auto_delegate",
         "context_load_threshold_pct",
         "min_lines_threshold",
@@ -250,6 +283,8 @@ def _detect_intensity(policy: dict[str, Any]) -> str:
         "daily_token_limit",
         "daily_call_limit",
         "daily_cost_limit_cny",
+        "max_call_duration_sec",
+        "idle_timeout_sec",
     )
     for preset_name, preset_vals in POLICY_PRESETS.items():
         if all(policy.get(k) == preset_vals[k] for k in keys):
@@ -261,9 +296,19 @@ def validate_and_normalize_policy(raw: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalize policy fields with safe bounds."""
     normalized = dict(DEFAULT_POLICY)
     normalized["enabled"] = bool(raw.get("enabled", normalized["enabled"]))
-    normalized["allow_auto_delegate"] = bool(
-        raw.get("allow_auto_delegate", normalized["allow_auto_delegate"])
-    )
+
+    if "delegation_mode" in raw:
+        raw_deleg = str(raw.get("delegation_mode") or "auto").strip().lower()
+        if raw_deleg not in VALID_DELEGATION_MODES:
+            raise ValueError(
+                f"策略字段 'delegation_mode' 无效 '{raw_deleg}'，可选: {', '.join(VALID_DELEGATION_MODES)}"
+            )
+        normalized["delegation_mode"] = raw_deleg
+        normalized["allow_auto_delegate"] = raw_deleg == "auto"
+    elif "allow_auto_delegate" in raw:
+        allow_auto = bool(raw.get("allow_auto_delegate"))
+        normalized["allow_auto_delegate"] = allow_auto
+        normalized["delegation_mode"] = "auto" if allow_auto else "threshold"
 
     int_bounds = {
         "context_load_threshold_pct": (0, 100),
@@ -273,6 +318,8 @@ def validate_and_normalize_policy(raw: dict[str, Any]) -> dict[str, Any]:
         "max_turns_per_task": (1, 100),
         "daily_token_limit": (0, 1000000000),
         "daily_call_limit": (0, 100000),
+        "max_call_duration_sec": (0, 7200),
+        "idle_timeout_sec": (0, 1200),
     }
     for field, (low, high) in int_bounds.items():
         val = raw.get(field, normalized[field])
@@ -298,14 +345,24 @@ def validate_and_normalize_policy(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"策略字段 'daily_limit_mode' 无效 '{raw_limit_mode}'，可选: {', '.join(VALID_LIMIT_MODES)}")
     normalized["daily_limit_mode"] = raw_limit_mode
 
-    raw_modes = raw.get("allowed_modes", normalized["allowed_modes"])
-    if not isinstance(raw_modes, list):
-        raise ValueError("策略字段 'allowed_modes' 必须是数组")
-    filtered_modes = [m for m in raw_modes if m in VALID_MODES]
-    if not filtered_modes:
-        raise ValueError("策略字段 'allowed_modes' 至少需包含一个有效权限模式")
-    # Preserve canonical order and deduplicate
-    normalized["allowed_modes"] = [m for m in VALID_MODES if m in filtered_modes]
+    if "permission_mode" in raw:
+        raw_pm = str(raw.get("permission_mode") or "follow-primary").strip().lower()
+        if raw_pm not in VALID_PERMISSION_MODES:
+            raise ValueError(
+                f"策略字段 'permission_mode' 无效 '{raw_pm}'，可选: {', '.join(VALID_PERMISSION_MODES)}"
+            )
+        normalized["permission_mode"] = raw_pm
+        normalized["allowed_modes"] = _permission_mode_to_allowed_modes(raw_pm)
+    else:
+        raw_modes = raw.get("allowed_modes", normalized["allowed_modes"])
+        if not isinstance(raw_modes, list):
+            raise ValueError("策略字段 'allowed_modes' 必须是数组")
+        filtered_modes = [m for m in raw_modes if m in VALID_MODES]
+        if not filtered_modes:
+            raise ValueError("策略字段 'allowed_modes' 至少需包含一个有效权限模式")
+        # Preserve canonical order and deduplicate
+        normalized["allowed_modes"] = [m for m in VALID_MODES if m in filtered_modes]
+        normalized["permission_mode"] = _infer_permission_mode(normalized["allowed_modes"])
     normalized["intensity"] = _detect_intensity(normalized)
     return normalized
 
@@ -406,7 +463,9 @@ def render_settings_jsonc(settings: dict[str, Any]) -> str:
         '  "policy": {\n'
         "    // Master kill switch for all subagent executions\n"
         f'    "enabled": {json.dumps(pol["enabled"])},\n\n'
-        "    // Allow the primary agent to autonomously delegate tasks based on thresholds below\n"
+        '    // Delegation mode: "auto" (primary agent decides) or "threshold" (custom thresholds trigger)\n'
+        f'    "delegation_mode": {json.dumps(pol["delegation_mode"])},\n\n'
+        "    // Allow the primary agent to autonomously delegate tasks (synced with delegation_mode == \"auto\")\n"
         f'    "allow_auto_delegate": {json.dumps(pol["allow_auto_delegate"])},\n\n'
         '    // Active intensity preset: "conservative" | "balanced" | "aggressive" | "custom"\n'
         f'    "intensity": {json.dumps(pol["intensity"])},\n\n'
@@ -428,7 +487,13 @@ def render_settings_jsonc(settings: dict[str, Any]) -> str:
         f'    "daily_call_limit": {pol["daily_call_limit"]},\n\n'
         "    // Daily hard cap on total subagent cost in CNY (0 = unlimited)\n"
         f'    "daily_cost_limit_cny": {pol["daily_cost_limit_cny"]},\n\n'
-        '    // Allowed sandbox permission modes: "read-only", "workspace-write", "danger-full-access"\n'
+        "    // Maximum single-call execution timeout in seconds (0 = unlimited)\n"
+        f'    "max_call_duration_sec": {pol["max_call_duration_sec"]},\n\n'
+        "    // Idle no-output timeout in seconds before aborting stalled subagents (0 = disabled)\n"
+        f'    "idle_timeout_sec": {pol["idle_timeout_sec"]},\n\n'
+        '    // Effective sandbox permission profile: "follow-primary" | "read-only" | "workspace-write" | "danger-full-access"\n'
+        f'    "permission_mode": {json.dumps(pol["permission_mode"])},\n\n'
+        '    // Allowed sandbox permission modes derived from permission_mode: "read-only", "workspace-write", "danger-full-access"\n'
         f'    "allowed_modes": {modes_json}\n'
         "  },\n\n"
         "  // Exchange Rate & Online Pricing Sync Behavior\n"
@@ -528,7 +593,7 @@ def apply_policy_preset(
     config_dir: Path | None = None,
     policy_file: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Apply a named intensity preset while preserving enabled, daily_limit_mode, and allowed_modes."""
+    """Apply a named intensity preset while preserving enabled, daily_limit_mode, permission_mode, and allowed_modes."""
     if intensity not in POLICY_PRESETS:
         raise ValueError(f"未知策略档位 '{intensity}'，可选: {', '.join(POLICY_PRESETS)}")
     current = load_policy(config_dir=config_dir, policy_file=policy_file)
@@ -537,6 +602,7 @@ def apply_policy_preset(
         **current,
         "intensity": intensity,
         "daily_limit_mode": current.get("daily_limit_mode", "cost"),
+        "delegation_mode": preset["delegation_mode"],
         "allow_auto_delegate": preset["allow_auto_delegate"],
         "context_load_threshold_pct": preset["context_load_threshold_pct"],
         "min_lines_threshold": preset["min_lines_threshold"],
@@ -546,6 +612,8 @@ def apply_policy_preset(
         "daily_token_limit": preset["daily_token_limit"],
         "daily_call_limit": preset["daily_call_limit"],
         "daily_cost_limit_cny": preset["daily_cost_limit_cny"],
+        "max_call_duration_sec": preset["max_call_duration_sec"],
+        "idle_timeout_sec": preset["idle_timeout_sec"],
     }
     return save_policy(updated, config_dir=config_dir, policy_file=policy_file)
 

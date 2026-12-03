@@ -14,6 +14,7 @@ interface UsageBucket {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  effective_tokens?: number;
   total_tokens: number;
   estimated_saved_main_output_tokens: number;
   cost_cny: number;
@@ -48,6 +49,7 @@ interface RecentCall {
 
 interface PolicyData {
   enabled: boolean;
+  delegation_mode?: 'auto' | 'threshold';
   allow_auto_delegate: boolean;
   intensity: string;
   daily_limit_mode: 'tokens' | 'cost';
@@ -59,6 +61,9 @@ interface PolicyData {
   daily_token_limit: number;
   daily_call_limit: number;
   daily_cost_limit_cny: number;
+  max_call_duration_sec: number;
+  idle_timeout_sec: number;
+  permission_mode?: 'follow-primary' | 'read-only' | 'workspace-write' | 'danger-full-access';
   allowed_modes: string[];
 }
 
@@ -144,7 +149,7 @@ interface DashboardState {
   };
 }
 
-const app = new App({ name: 'Zero-G Offload', version: '3.1.0' }, {});
+const app = new App({ name: 'Zero-G Offload', version: '3.2.0' }, {});
 
 let currentState: DashboardState | null = null;
 let currentLang: LanguageCode = 'zh-CN';
@@ -166,6 +171,7 @@ let policyModalOpen = false;
 let modalEditId: string | null = null;
 let modalMode: 'preset' | 'custom' = 'preset';
 let quotaMode: 'tokens' | 'cost' = 'cost';
+let draftDelegationMode: 'auto' | 'threshold' = 'auto';
 let draftDailyTokenLimit = 0;
 let draftDailyCostLimit = 0;
 
@@ -237,10 +243,27 @@ function heatLevel(val: number, maxVal: number): number {
   return 1;
 }
 
+const localizedToastRenderers = new Map<string, () => void>();
+
 function setToast(id: string, msg: string, kind: 'ok' | 'err' | '' = ''): void {
+  localizedToastRenderers.delete(id);
   const node = el<HTMLSpanElement>(id);
   node.textContent = msg;
   node.className = kind ? `toast ${kind}` : 'toast';
+}
+
+function setLocalizedToast(
+  id: string,
+  renderMsg: (lang: LanguageCode) => string,
+  kind: 'ok' | 'err' | '' = '',
+): void {
+  const render = (): void => {
+    const node = el<HTMLSpanElement>(id);
+    node.textContent = renderMsg(currentLang);
+    node.className = kind ? `toast ${kind}` : 'toast';
+  };
+  localizedToastRenderers.set(id, render);
+  render();
 }
 
 function populateApiModalSelects(lang: LanguageCode): void {
@@ -324,35 +347,26 @@ function applyStaticTranslations(lang: LanguageCode): void {
   el<HTMLHeadingElement>('policyModalTitle').textContent = t(lang, 'policyModalTitle');
   el<HTMLButtonElement>('policyModalCloseBtn').textContent = t(lang, 'btnClose');
   el<HTMLButtonElement>('policyModalCancelBtn').textContent = t(lang, 'btnCancel');
-  el<HTMLSpanElement>('switchAutoText').textContent = t(lang, 'switchAuto');
+  el<HTMLButtonElement>('delegateModeAutoBtn').textContent = t(lang, 'delegateModeAuto');
+  el<HTMLButtonElement>('delegateModeThresholdBtn').textContent = t(lang, 'delegateModeThreshold');
   el<HTMLLabelElement>('lblMinLines').textContent = t(lang, 'lblMinLines');
   el<HTMLLabelElement>('lblMinFiles').textContent = t(lang, 'lblMinFiles');
   el<HTMLLabelElement>('lblMinSteps').textContent = t(lang, 'lblMinSteps');
   el<HTMLLabelElement>('lblMaxTurns').textContent = t(lang, 'lblMaxTurns');
   el<HTMLLabelElement>('lblContextLoad').textContent = t(lang, 'lblContextLoad');
   el<HTMLLabelElement>('lblDailyCalls').textContent = t(lang, 'lblDailyCalls');
+  el<HTMLLabelElement>('lblMaxDuration').textContent = t(lang, 'lblMaxDuration');
+  el<HTMLLabelElement>('lblIdleTimeout').textContent = t(lang, 'lblIdleTimeout');
   el<HTMLLabelElement>('lblDailyQuota').textContent = t(lang, 'lblDailyQuota');
   el<HTMLButtonElement>('dailyQuotaModeBtn').textContent = t(
     lang,
     quotaMode === 'cost' ? 'quotaModeCost' : 'quotaModeTokens',
   );
   el<HTMLSpanElement>('lblAllowedModes').textContent = t(lang, 'lblAllowedModes');
-  el<HTMLButtonElement>('modesHelpToggleBtn').title = t(lang, 'modesHelpBtnTitle');
-  el<HTMLDivElement>('modeReadOnlyDesc').textContent = t(lang, 'modeReadOnlyDesc');
-  el<HTMLDivElement>('modeWorkspaceWriteDesc').textContent = t(lang, 'modeWorkspaceWriteDesc');
-  el<HTMLDivElement>('modeDangerFullDesc').textContent = t(lang, 'modeDangerFullDesc');
-
-  const modeTipMap: Record<string, string> = {
-    'read-only': t(lang, 'modeReadOnlyDesc'),
-    'workspace-write': t(lang, 'modeWorkspaceWriteDesc'),
-    'danger-full-access': t(lang, 'modeDangerFullDesc'),
-  };
-  document.querySelectorAll<HTMLInputElement>('.mode-cb').forEach((cb) => {
-    const parentLabel = cb.closest('label');
-    if (parentLabel && modeTipMap[cb.value]) {
-      parentLabel.title = modeTipMap[cb.value];
-    }
-  });
+  el<HTMLSpanElement>('lblModeFollowPrimary').textContent = t(lang, 'modeFollowPrimary');
+  el<HTMLSpanElement>('lblModeReadOnly').textContent = t(lang, 'modeReadOnly');
+  el<HTMLSpanElement>('lblModeWorkspaceWrite').textContent = t(lang, 'modeWorkspaceWrite');
+  el<HTMLSpanElement>('lblModeDangerFull').textContent = t(lang, 'modeDangerFull');
 
   el<HTMLButtonElement>('savePolicyBtn').textContent = t(lang, 'btnSavePolicy');
 
@@ -397,7 +411,13 @@ function applyStaticTranslations(lang: LanguageCode): void {
   // Help Modal labels
   el<HTMLHeadingElement>('helpModalTitle').textContent = t(lang, 'helpModalTitle');
   el<HTMLButtonElement>('helpModalCloseBtn').textContent = t(lang, 'btnClose');
-  el<HTMLDivElement>('helpModalToast').textContent = t(lang, 'helpModalHint');
+  if (!localizedToastRenderers.has('helpModalToast')) {
+    el<HTMLDivElement>('helpModalToast').textContent = t(lang, 'helpModalHint');
+  }
+
+  for (const renderToast of localizedToastRenderers.values()) {
+    renderToast();
+  }
 }
 
 function renderHeaderAndMetrics(state: DashboardState): void {
@@ -433,9 +453,10 @@ function renderHeaderAndMetrics(state: DashboardState): void {
   el<HTMLDivElement>('todayMainVal').textContent = fmtSelectedMetric(today, cur);
   el<HTMLDivElement>('todaySubVal').textContent = t(currentLang, 'subCallsSteps', { calls: today.calls, steps: today.steps });
 
+  const effTokens = Number(today.effective_tokens ?? (today.input_tokens + today.output_tokens));
   const pct = limitMode === 'cost'
     ? (policy.daily_cost_limit_cny > 0 ? Math.min(100, Math.round((today.cost_cny / policy.daily_cost_limit_cny) * 100)) : 0)
-    : (policy.daily_token_limit > 0 ? Math.min(100, Math.round((today.total_tokens / policy.daily_token_limit) * 100)) : 0);
+    : (policy.daily_token_limit > 0 ? Math.min(100, Math.round((effTokens / policy.daily_token_limit) * 100)) : 0);
   const bar = el<HTMLDivElement>('tokenProgress');
   bar.style.width = `${pct}%`;
   bar.className = pct >= 95 ? 'progress-fill danger' : pct >= 75 ? 'progress-fill warn' : 'progress-fill';
@@ -461,7 +482,7 @@ function renderHeaderAndMetrics(state: DashboardState): void {
   const quotaMain = el<HTMLDivElement>('quotaMainVal');
   if (limitMode === 'tokens') {
     if (policy.daily_token_limit > 0) {
-      const remTok = Math.max(0, policy.daily_token_limit - today.total_tokens);
+      const remTok = Math.max(0, policy.daily_token_limit - effTokens);
       quotaMain.textContent = `${fmtCompact(remTok)} tokens`;
     } else {
       quotaMain.textContent = t(currentLang, 'quotaUnlimited');
@@ -811,27 +832,54 @@ function syncQuotaInputUI(): void {
   }
 }
 
+function syncDelegationModeUI(): void {
+  el<HTMLButtonElement>('delegateModeAutoBtn').classList.toggle('active', draftDelegationMode === 'auto');
+  el<HTMLButtonElement>('delegateModeThresholdBtn').classList.toggle('active', draftDelegationMode === 'threshold');
+  el<HTMLDivElement>('thresholdFieldsGroup').style.display = draftDelegationMode === 'threshold' ? 'grid' : 'none';
+}
+
+function resolvePermissionMode(policy: PolicyData): 'follow-primary' | 'read-only' | 'workspace-write' | 'danger-full-access' {
+  if (
+    policy.permission_mode === 'follow-primary'
+    || policy.permission_mode === 'read-only'
+    || policy.permission_mode === 'workspace-write'
+    || policy.permission_mode === 'danger-full-access'
+  ) {
+    return policy.permission_mode;
+  }
+  const modes = policy.allowed_modes || [];
+  if (modes.length === 1 && modes[0] === 'read-only') return 'read-only';
+  if (!modes.includes('danger-full-access')) return 'workspace-write';
+  return 'follow-primary';
+}
+
 function openPolicyModal(): void {
   if (!currentState) return;
   const { policy } = currentState;
   policyModalOpen = true;
-  el<HTMLInputElement>('autoDelegateInput').checked = Boolean(policy.allow_auto_delegate);
+  draftDelegationMode = policy.delegation_mode
+    ? (policy.delegation_mode === 'threshold' ? 'threshold' : 'auto')
+    : (policy.allow_auto_delegate ? 'auto' : 'threshold');
+  syncDelegationModeUI();
+
   el<HTMLInputElement>('minLinesInput').value = String(policy.min_lines_threshold);
   el<HTMLInputElement>('minFilesInput').value = String(policy.min_files_threshold);
   el<HTMLInputElement>('minStepsInput').value = String(policy.min_steps_threshold);
   el<HTMLInputElement>('maxTurnsInput').value = String(policy.max_turns_per_task);
   el<HTMLInputElement>('contextLoadInput').value = String(policy.context_load_threshold_pct ?? 60);
   el<HTMLInputElement>('dailyCallLimitInput').value = String(policy.daily_call_limit);
+  el<HTMLInputElement>('maxDurationInput').value = String(policy.max_call_duration_sec ?? 300);
+  el<HTMLInputElement>('idleTimeoutInput').value = String(policy.idle_timeout_sec ?? 60);
 
   draftDailyTokenLimit = Number(policy.daily_token_limit) || 0;
   draftDailyCostLimit = Number(policy.daily_cost_limit_cny) || 0;
   quotaMode = policy.daily_limit_mode === 'tokens' ? 'tokens' : 'cost';
   syncQuotaInputUI();
 
-  document.querySelectorAll<HTMLInputElement>('.mode-cb').forEach((cb) => {
-    cb.checked = policy.allowed_modes.includes(cb.value);
+  const permMode = resolvePermissionMode(policy);
+  document.querySelectorAll<HTMLInputElement>('.mode-radio').forEach((rb) => {
+    rb.checked = rb.value === permMode;
   });
-  el<HTMLDivElement>('modesHelpBox').classList.remove('open');
   setToast('policyModalToast', '');
   el<HTMLDivElement>('policyModalBackdrop').classList.add('open');
 }
@@ -1109,7 +1157,11 @@ function openHelpModal(): void {
     copyBtn.textContent = t(currentLang, 'btnCopy');
     copyBtn.addEventListener('click', () => {
       void navigator.clipboard?.writeText(snippet).then(() => {
-        setToast('helpModalToast', t(currentLang, 'toastCopied', { title: localizedTitle }), 'ok');
+        setLocalizedToast(
+          'helpModalToast',
+          (lang) => t(lang, 'toastCopied', { title: tDynamic(lang, `helpHost_${hostKey}_title`, info.title) }),
+          'ok',
+        );
       });
     });
     top.append(title, copyBtn);
@@ -1210,7 +1262,8 @@ async function saveModalApi(): Promise<void> {
   if (data) {
     renderAll(data);
     closeApiModal();
-    setToast('providerToast', t(currentLang, 'toastSavedModel', { model: String(config.model) }), 'ok');
+    const savedModel = String(config.model);
+    setLocalizedToast('providerToast', (lang) => t(lang, 'toastSavedModel', { model: savedModel }), 'ok');
   }
 }
 
@@ -1268,8 +1321,15 @@ async function applyPreset(intensity: string): Promise<void> {
   const data = await callAppTool<DashboardState>('app_apply_preset', { intensity });
   if (data) {
     renderAll(data);
-    const meta = presetLocalizedMeta(intensity, data.presets[intensity] || { label: intensity, description: '' });
-    setToast('policyToast', t(currentLang, 'toastPresetApplied', { label: meta.label }), 'ok');
+    const fallbackMeta = data.presets[intensity] || { label: intensity, description: '' };
+    setLocalizedToast(
+      'policyToast',
+      (lang) => {
+        const meta = presetLocalizedMeta(intensity, fallbackMeta);
+        return t(lang, 'toastPresetApplied', { label: meta.label });
+      },
+      'ok',
+    );
   }
 }
 
@@ -1280,10 +1340,8 @@ async function savePolicy(): Promise<void> {
   } else {
     draftDailyTokenLimit = currentQuotaVal;
   }
-  const allowedModes: string[] = [];
-  document.querySelectorAll<HTMLInputElement>('.mode-cb').forEach((cb) => {
-    if (cb.checked) allowedModes.push(cb.value);
-  });
+  const selectedRadio = document.querySelector<HTMLInputElement>('.mode-radio:checked');
+  const permissionMode = (selectedRadio?.value || 'follow-primary') as PolicyData['permission_mode'];
   setToast('policyModalToast', t(currentLang, 'saving'));
   const cnyPer1M = currentState ? getActiveModelCnyPer1M(currentState) : 2.0;
   if (quotaMode === 'cost') {
@@ -1302,7 +1360,8 @@ async function savePolicy(): Promise<void> {
     {
       policy: {
         enabled: currentState ? Boolean(currentState.policy.enabled) : true,
-        allow_auto_delegate: el<HTMLInputElement>('autoDelegateInput').checked,
+        delegation_mode: draftDelegationMode,
+        allow_auto_delegate: draftDelegationMode === 'auto',
         daily_limit_mode: quotaMode,
         context_load_threshold_pct: Number(el<HTMLInputElement>('contextLoadInput').value),
         min_lines_threshold: Number(el<HTMLInputElement>('minLinesInput').value),
@@ -1310,9 +1369,11 @@ async function savePolicy(): Promise<void> {
         min_steps_threshold: Number(el<HTMLInputElement>('minStepsInput').value),
         max_turns_per_task: Number(el<HTMLInputElement>('maxTurnsInput').value),
         daily_call_limit: Number(el<HTMLInputElement>('dailyCallLimitInput').value),
+        max_call_duration_sec: Number(el<HTMLInputElement>('maxDurationInput').value),
+        idle_timeout_sec: Number(el<HTMLInputElement>('idleTimeoutInput').value),
         daily_token_limit: draftDailyTokenLimit,
         daily_cost_limit_cny: draftDailyCostLimit,
-        allowed_modes: allowedModes,
+        permission_mode: permissionMode,
       },
     },
     'policyModalToast',
@@ -1320,7 +1381,7 @@ async function savePolicy(): Promise<void> {
   if (data) {
     renderAll(data);
     closePolicyModal();
-    setToast('policyToast', t(currentLang, 'toastPolicySaved'), 'ok');
+    setLocalizedToast('policyToast', (lang) => t(lang, 'toastPolicySaved'), 'ok');
   }
 }
 
@@ -1328,7 +1389,8 @@ async function switchProvider(providerId: string): Promise<void> {
   const data = await callAppTool<DashboardState>('app_set_active_provider', { provider_id: providerId }, 'providerToast');
   if (data) {
     renderAll(data);
-    setToast('providerToast', t(currentLang, 'toastActivated', { model: data.doctor.active_model || providerId }), 'ok');
+    const activeModel = data.doctor.active_model || providerId;
+    setLocalizedToast('providerToast', (lang) => t(lang, 'toastActivated', { model: activeModel }), 'ok');
   }
 }
 
@@ -1339,7 +1401,7 @@ async function removeProviderFromModal(): Promise<void> {
   if (data) {
     renderAll(data);
     closeApiModal();
-    setToast('providerToast', t(currentLang, 'toastDeletedModel', { id: target }), 'ok');
+    setLocalizedToast('providerToast', (lang) => t(lang, 'toastDeletedModel', { id: target }), 'ok');
   }
 }
 
@@ -1383,6 +1445,14 @@ function setupListeners(): void {
   el<HTMLDivElement>('policyModalBackdrop').addEventListener('click', (ev) => {
     if (ev.target === el<HTMLDivElement>('policyModalBackdrop')) closePolicyModal();
   });
+  el<HTMLButtonElement>('delegateModeAutoBtn').addEventListener('click', () => {
+    draftDelegationMode = 'auto';
+    syncDelegationModeUI();
+  });
+  el<HTMLButtonElement>('delegateModeThresholdBtn').addEventListener('click', () => {
+    draftDelegationMode = 'threshold';
+    syncDelegationModeUI();
+  });
   el<HTMLButtonElement>('dailyQuotaModeBtn').addEventListener('click', () => {
     const val = Math.max(0, Number(el<HTMLInputElement>('dailyQuotaInput').value) || 0);
     const cnyPer1M = currentState ? getActiveModelCnyPer1M(currentState) : 2.0;
@@ -1409,9 +1479,6 @@ function setupListeners(): void {
   el<HTMLButtonElement>('runEnvTestBtn').addEventListener('click', () => void runEnvTestInSettings());
   el<HTMLButtonElement>('openConfigBtn').addEventListener('click', () => void openConfigFileFromSettings());
   el<HTMLButtonElement>('openDebugLogBtn').addEventListener('click', () => void openDebugLogFromSettings());
-  el<HTMLButtonElement>('modesHelpToggleBtn').addEventListener('click', () => {
-    el<HTMLDivElement>('modesHelpBox').classList.toggle('open');
-  });
 
   // API Modal listeners
   el<HTMLButtonElement>('apiModalCloseBtn').addEventListener('click', closeApiModal);

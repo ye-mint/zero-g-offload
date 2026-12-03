@@ -11,8 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..runner import truncate_text
-from .base import ExecutionRequest, ExecutionResult, SubagentAdapter, TokenUsage
+from ..runner import run_process_with_idle_timeout, truncate_text
+from .base import ExecutionRequest, ExecutionResult, SubagentAdapter, TokenUsage, build_primary_agent_tip
 
 
 def _write_cli_log(
@@ -131,41 +131,35 @@ class _BaseCliAdapter(SubagentAdapter):
         cmd_bin = self._resolve_command(provider_cfg, env)
         if not cmd_bin:
             cmd_name = str(provider_cfg.get("command") or self.default_command or "<unset>")
+            err_msg = f"未找到外部 Agent CLI 命令: {cmd_name}"
             return ExecutionResult(
                 status="error",
                 exit_code=2,
                 error_code="CLI_NOT_FOUND",
-                error_message=f"未找到外部 Agent CLI 命令: {cmd_name}",
+                error_message=err_msg,
+                primary_agent_tip=build_primary_agent_tip("CLI_NOT_FOUND", err_msg),
             )
 
         cmd = self._build_args(cmd_bin, request, provider_cfg)
         started = time.monotonic()
-        timed_out = False
+        timeout_reason: str | None = None
         exit_code = 1
         raw_stdout = ""
         raw_stderr = ""
 
         try:
-            proc = subprocess.run(
+            exit_code, raw_stdout, raw_stderr, timeout_reason = run_process_with_idle_timeout(
                 cmd,
-                input=request.prompt.encode("utf-8"),
-                capture_output=True,
-                cwd=str(request.workdir),
+                input_bytes=request.prompt.encode("utf-8"),
+                cwd=request.workdir,
                 env=env,
-                timeout=request.timeout,
-                check=False,
+                timeout_sec=request.timeout,
+                idle_timeout_sec=request.idle_timeout,
             )
-            exit_code = proc.returncode
-            raw_stdout = proc.stdout.decode("utf-8", errors="replace")
-            raw_stderr = proc.stderr.decode("utf-8", errors="replace")
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = -1
-            raw_stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
-            raw_stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
         except OSError as exc:
             raw_stderr = str(exc)
 
+        timed_out = timeout_reason is not None
         duration_sec = round(time.monotonic() - started, 2)
         final_text, usage, parsed_sid, steps = _extract_cli_usage_and_text(raw_stdout)
         log_dir = request.log_dir or (request.workdir / ".zero-g-logs")
@@ -178,16 +172,36 @@ class _BaseCliAdapter(SubagentAdapter):
                 "workdir": str(request.workdir),
                 "exit_code": exit_code,
                 "timed_out": timed_out,
+                "timeout_reason": timeout_reason,
                 "duration_sec": duration_sec,
             },
             raw_stdout,
             raw_stderr,
         )
 
-        status = "timeout" if timed_out else ("ok" if exit_code == 0 else "error")
         stderr_tail = None
-        if status != "ok" and raw_stderr.strip():
+        if raw_stderr.strip():
             stderr_tail = "\n".join(raw_stderr.strip().splitlines()[-5:])
+
+        limit_type: str | None = None
+        error_code: str | None = None
+        error_message: str | None = None
+        if timeout_reason == "idle":
+            status = "timeout"
+            error_code = "SUBAGENT_IDLE_TIMEOUT"
+            limit_type = "idle_timeout_sec"
+            error_message = f"外部 CLI 连续 {request.idle_timeout}s 未生成输出（空闲超时熔断）"
+        elif timeout_reason == "total":
+            status = "timeout"
+            error_code = "SUBAGENT_TIMEOUT"
+            limit_type = "max_call_duration_sec"
+            error_message = f"CLI 执行超过单次时长上限（>{request.timeout}s）"
+        elif exit_code == 0:
+            status = "ok"
+        else:
+            status = "error"
+            error_code = "CLI_ERROR"
+            error_message = stderr_tail or f"CLI 异常退出（exit_code={exit_code}）"
 
         return ExecutionResult(
             status=status,
@@ -197,10 +211,17 @@ class _BaseCliAdapter(SubagentAdapter):
             steps=steps,
             usage=usage,
             final_message=truncate_text(final_text, request.max_chars, log_file),
+            full_final_message=final_text,
             log_file=str(log_file),
-            error_code="TIMEOUT" if timed_out else (None if status == "ok" else "CLI_ERROR"),
-            error_message=f"CLI 执行超时（>{request.timeout}s）" if timed_out else (stderr_tail if status != "ok" else None),
-            stderr_tail=stderr_tail,
+            error_code=error_code,
+            error_message=error_message,
+            stderr_tail=stderr_tail if status != "ok" else None,
+            limit_type=limit_type,
+            primary_agent_tip=(
+                build_primary_agent_tip(error_code or "CLI_ERROR", error_message or "", limit_type=limit_type)
+                if status != "ok"
+                else None
+            ),
         )
 
     def check_health(

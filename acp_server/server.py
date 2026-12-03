@@ -17,7 +17,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from zero_g_offload.adapters import ExecutionRequest, get_adapter  # noqa: E402
+from zero_g_offload.adapters import ExecutionRequest, build_primary_agent_tip, get_adapter  # noqa: E402
 from zero_g_offload.cli import build_doctor_report  # noqa: E402
 from zero_g_offload.config import (  # noqa: E402
     load_defaults,
@@ -143,7 +143,14 @@ class AcpDispatcher:
 
         policy = load_policy()
         if not policy.get("enabled", True):
-            return {"stopReason": "refusal", "error": "POLICY_DISABLED"}
+            err_msg = "策略已禁用子代理调用（policy.enabled=false，触发【插件总开关关闭】）。"
+            return {
+                "stopReason": "refusal",
+                "error": "POLICY_DISABLED",
+                "limit_type": "enabled",
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_DISABLED", err_msg, limit_type="enabled"),
+            }
 
         roles = load_roles()
         defaults = load_defaults()
@@ -153,12 +160,58 @@ class AcpDispatcher:
         role_cfg = roles[role_name]
         mode = str(params.get("mode") or role_cfg.get("mode") or defaults.get("default_mode", "workspace-write"))
         if mode not in policy.get("allowed_modes", []):
-            return {"stopReason": "refusal", "error": "POLICY_MODE_DENIED"}
+            err_msg = f"权限模式 '{mode}' 不在策略允许列表 {policy.get('allowed_modes', [])} 内（触发【沙箱权限模式限制】）。"
+            return {
+                "stopReason": "refusal",
+                "error": "POLICY_MODE_DENIED",
+                "limit_type": "allowed_modes",
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_MODE_DENIED", err_msg, limit_type="allowed_modes"),
+            }
+
+        pricing_cfg = load_pricing()
+        today_summary = summarize_usage(load_usage_records(), pricing_cfg=pricing_cfg)["today"]
+        limit_mode = str(policy.get("daily_limit_mode") or "cost").strip().lower()
+        daily_token_limit = int(policy.get("daily_token_limit", 0))
+        daily_call_limit = int(policy.get("daily_call_limit", 0))
+        daily_cost_limit = float(policy.get("daily_cost_limit_cny", 0.0))
+        eff_tokens = int(today_summary.get("effective_tokens") or (today_summary["input_tokens"] + today_summary["output_tokens"]))
+
+        if limit_mode == "tokens" and daily_token_limit > 0 and eff_tokens >= daily_token_limit:
+            err_msg = f"已达【每日有效 Token 上限】熔断：{eff_tokens:,} >= {daily_token_limit:,}。"
+            return {
+                "stopReason": "refusal",
+                "error": "POLICY_DAILY_LIMIT_EXCEEDED",
+                "limit_type": "daily_token_limit",
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_token_limit"),
+            }
+        if daily_call_limit > 0 and today_summary["calls"] >= daily_call_limit:
+            err_msg = f"已达【每日调用次数上限】熔断：{today_summary['calls']} >= {daily_call_limit}。"
+            return {
+                "stopReason": "refusal",
+                "error": "POLICY_DAILY_LIMIT_EXCEEDED",
+                "limit_type": "daily_call_limit",
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_call_limit"),
+            }
+        if limit_mode == "cost" and daily_cost_limit > 0 and today_summary["cost_cny"] >= daily_cost_limit:
+            err_msg = f"已达【每日费用上限 (CNY)】熔断：¥{today_summary['cost_cny']:.2f} >= ¥{daily_cost_limit:.2f}。"
+            return {
+                "stopReason": "refusal",
+                "error": "POLICY_DAILY_LIMIT_EXCEEDED",
+                "limit_type": "daily_cost_limit_cny",
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_cost_limit_cny"),
+            }
 
         provider_id, provider_cfg = get_provider(params.get("provider") or sess.get("provider"))
         adapter = get_adapter(str(provider_cfg.get("adapter") or "dsh"))
         model_name = str(params.get("model") or provider_cfg.get("model") or "deepseek-flash")
-        pricing_cfg = load_pricing()
+
+        policy_max_dur = int(policy.get("max_call_duration_sec", 600))
+        call_timeout = policy_max_dur if policy_max_dur > 0 else int(defaults.get("timeout_sec", 600))
+        idle_timeout = int(policy.get("idle_timeout_sec", 180))
 
         env, _src, env_path = load_env_vars()
         prompt = build_prompt(task_text, role_cfg=role_cfg, is_resume=bool(sess.get("subagent_session_id")))
@@ -168,7 +221,8 @@ class AcpDispatcher:
             mode=mode,
             session_id=sess.get("subagent_session_id"),
             log_dir=workdir / str(defaults.get("log_dir_name", ".zero-g-logs")),
-            timeout=int(defaults.get("timeout_sec", 300)),
+            timeout=call_timeout,
+            idle_timeout=idle_timeout,
             max_chars=int(defaults.get("max_chars", 2500)),
             env_file_path=env_path,
             task_name=sid or "acp-task",
@@ -204,7 +258,7 @@ class AcpDispatcher:
                 }
             )
 
-        return {
+        resp: dict[str, Any] = {
             "stopReason": "end_turn" if res_dict["status"] == "ok" else "error",
             "output": res_dict.get("final_message", ""),
             "status": res_dict["status"],
@@ -213,6 +267,10 @@ class AcpDispatcher:
             "usage": res_dict["usage"],
             "cost": cost_info,
         }
+        for extra_key in ("error_code", "error_message", "limit_type", "primary_agent_tip"):
+            if res_dict.get(extra_key):
+                resp[extra_key] = res_dict[extra_key]
+        return resp
 
 
 def run_stdio_loop() -> None:

@@ -32,10 +32,14 @@ class DshAdapter(SubagentAdapter):
             session_id=request.session_id,
             log_dir=request.log_dir,
             timeout=request.timeout,
+            idle_timeout=request.idle_timeout,
             max_chars=request.max_chars,
             env_file_path=request.env_file_path,
             task_name=request.task_name,
             role=request.role,
+            on_session_id=request.on_session_id,
+            on_progress=request.on_progress,
+            cancel_event=request.cancel_event,
         )
         raw_usage = res.get("usage") or {}
         usage = TokenUsage(
@@ -53,10 +57,14 @@ class DshAdapter(SubagentAdapter):
             steps=int(res.get("steps") or 0),
             usage=usage,
             final_message=str(res.get("final_message") or ""),
+            full_final_message=str(res.get("full_final_message") or res.get("final_message") or ""),
             log_file=str(res.get("log_file") or ""),
             error_code=res.get("error_code"),
             error_message=res.get("error_message"),
             stderr_tail=res.get("stderr_tail"),
+            limit_type=res.get("limit_type"),
+            recovery_scope=res.get("recovery_scope"),
+            primary_agent_tip=res.get("primary_agent_tip"),
         )
 
     def check_health(

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import platform
+import signal
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
-from .adapters import ExecutionRequest, get_adapter
+from .adapters import ExecutionRequest, build_primary_agent_tip, get_adapter, get_recovery_scope
 from .config import (
     FRAMEWORK_ROOT,
     load_defaults,
@@ -38,6 +41,66 @@ from .telemetry import (
 
 def _emit_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False))
+
+
+def _emit_result(payload: dict[str, Any], output_file: str | None = None) -> None:
+    if output_file:
+        out_path = Path(output_file).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _emit_json(payload)
+
+
+def _readonly_state_path(workdir: Path, defaults: dict[str, Any]) -> Path:
+    digest = hashlib.sha256(str(workdir.resolve()).encode("utf-8")).hexdigest()[:16]
+    return FRAMEWORK_ROOT / "data" / "readonly_states" / f"{digest}_{defaults.get('state_file_name', '.zero-g-state.json').lstrip('.')}"
+
+
+def _resolve_state_and_log_paths(
+    workdir: Path,
+    mode: str,
+    defaults: dict[str, Any],
+    *,
+    explicit_state_file: str | None,
+    explicit_log_dir: str | None,
+) -> tuple[Path, Path]:
+    """Resolve state_path and log_dir, isolating read-only workdirs from stray writes."""
+    state_name = str(defaults.get("state_file_name", ".zero-g-state.json"))
+    log_name = str(defaults.get("log_dir_name", ".zero-g-logs"))
+
+    if explicit_log_dir:
+        log_dir = Path(explicit_log_dir).expanduser().resolve()
+    elif mode == "read-only":
+        log_dir = FRAMEWORK_ROOT / "data" / "readonly_logs"
+    else:
+        log_dir = workdir / log_name
+
+    if explicit_state_file:
+        state_path = Path(explicit_state_file).expanduser().resolve()
+    elif mode == "read-only":
+        state_path = (log_dir / state_name) if explicit_log_dir else _readonly_state_path(workdir, defaults)
+    else:
+        state_path = workdir / state_name
+
+    return state_path, log_dir
+
+
+def _candidate_state_paths(
+    workdir: Path,
+    defaults: dict[str, Any],
+    *,
+    explicit_state_file: str | None,
+    explicit_log_dir: str | None,
+) -> list[Path]:
+    if explicit_state_file:
+        return [Path(explicit_state_file).expanduser().resolve()]
+    state_name = str(defaults.get("state_file_name", ".zero-g-state.json"))
+    candidates: list[Path] = []
+    if explicit_log_dir:
+        candidates.append(Path(explicit_log_dir).expanduser().resolve() / state_name)
+    candidates.append(workdir / state_name)
+    candidates.append(_readonly_state_path(workdir, defaults))
+    return candidates
 
 
 def _read_task_text(task: str | None, task_file: str | None) -> tuple[str | None, str | None]:
@@ -81,11 +144,22 @@ def _add_common_exec_args(parser: argparse.ArgumentParser, defaults: dict[str, A
         help="Extra cordis patch YAML passed to dsh (repeatable).",
     )
     parser.add_argument("--log-dir", help="Override directory for logs.")
+    parser.add_argument("--state-file", help="Override path for task session state JSON.")
+    parser.add_argument("--output-file", help="Write full JSON result to this UTF-8 file.")
+    parser.add_argument(
+        "--save-message-to",
+        help="Save full untruncated final_message to this UTF-8 markdown/text file.",
+    )
+    parser.add_argument(
+        "--progress",
+        action="store_true",
+        help="Emit compact per-step progress heartbeats to stderr while running.",
+    )
     parser.add_argument(
         "--timeout",
         type=int,
-        default=int(defaults.get("timeout_sec", 300)),
-        help="Subprocess or HTTP timeout in seconds.",
+        default=None,
+        help="Subprocess or HTTP timeout in seconds (defaults to policy max_call_duration_sec).",
     )
     parser.add_argument(
         "--max-chars",
@@ -283,7 +357,13 @@ def cmd_export_mcp_config(args: argparse.Namespace) -> int:
 
 def cmd_tasks(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
     workdir = Path(args.workdir).resolve()
-    state_path = workdir / str(defaults.get("state_file_name", ".zero-g-state.json"))
+    candidates = _candidate_state_paths(
+        workdir,
+        defaults,
+        explicit_state_file=getattr(args, "state_file", None),
+        explicit_log_dir=getattr(args, "log_dir", None),
+    )
+    state_path = next((p for p in candidates if p.is_file()), candidates[0])
     store = TaskStateStore(state_path)
     _emit_json(
         {
@@ -302,104 +382,155 @@ def _execute_delegation(
     *,
     is_resume: bool,
 ) -> int:
+    output_file: str | None = getattr(args, "output_file", None)
     workdir = Path(args.workdir).resolve()
     if not workdir.is_dir():
-        _emit_json(
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "INVALID_WORKDIR",
                 "error_message": f"工作目录不存在: {workdir}",
-            }
+            },
+            output_file,
         )
         return 2
 
     task_text, task_err = _read_task_text(args.task, args.task_file)
     if task_err or task_text is None:
-        _emit_json(
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "INVALID_TASK",
                 "error_message": task_err or "任务无效",
-            }
+            },
+            output_file,
         )
         return 2
 
     roles = load_roles()
-    state_path = workdir / str(defaults.get("state_file_name", ".zero-g-state.json"))
-    store = TaskStateStore(state_path)
     task_name: str | None = getattr(args, "task_name", None)
+    explicit_state = getattr(args, "state_file", None)
+    explicit_log_dir = getattr(args, "log_dir", None)
+    candidates = _candidate_state_paths(
+        workdir,
+        defaults,
+        explicit_state_file=explicit_state,
+        explicit_log_dir=explicit_log_dir,
+    )
+
+    saved_entry: dict[str, Any] | None = None
+    matched_state_path: Path | None = None
+    if task_name:
+        for cand_path in candidates:
+            cand_entry = TaskStateStore(cand_path).get(task_name)
+            if cand_entry:
+                saved_entry = cand_entry
+                matched_state_path = cand_path
+                break
 
     session_id: str | None = None
-    role_name = getattr(args, "role", None) or str(defaults.get("default_role", "coder"))
+    role_arg = getattr(args, "role", None)
+    role_name = role_arg or str(defaults.get("default_role", "coder"))
 
     if is_resume:
         session_id = getattr(args, "session_id", None)
         if not session_id and task_name:
-            saved = store.get(task_name)
-            if not saved or not saved.get("session_id"):
-                _emit_json(
+            if not saved_entry or not saved_entry.get("session_id"):
+                _emit_result(
                     {
                         "status": "error",
                         "error_code": "TASK_NOT_FOUND",
-                        "error_message": f"未在 {state_path} 找到任务 '{task_name}' 的 session_id",
-                    }
+                        "error_message": f"未在 {[str(p) for p in candidates]} 找到任务 '{task_name}' 的 session_id",
+                    },
+                    output_file,
                 )
                 return 2
-            session_id = str(saved["session_id"])
-            role_name = str(saved.get("role") or role_name)
+            session_id = str(saved_entry["session_id"])
+            role_name = role_arg or str(saved_entry.get("role") or role_name)
     elif getattr(args, "session_id", None):
         session_id = args.session_id
         is_resume = True
 
     if role_name not in roles:
-        _emit_json(
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "UNKNOWN_ROLE",
                 "error_message": f"未知角色 '{role_name}'，可用角色: {', '.join(roles.keys())}",
-            }
+            },
+            output_file,
         )
         return 2
 
     role_cfg = roles[role_name]
-    mode = args.mode or role_cfg.get("mode") or str(defaults.get("default_mode", "workspace-write"))
+    saved_mode = str(saved_entry.get("mode")) if saved_entry and saved_entry.get("mode") else None
+    mode = args.mode or saved_mode or role_cfg.get("mode") or str(defaults.get("default_mode", "workspace-write"))
+
+    state_path, log_dir = _resolve_state_and_log_paths(
+        workdir,
+        mode,
+        defaults,
+        explicit_state_file=explicit_state,
+        explicit_log_dir=explicit_log_dir,
+    )
+    if is_resume and matched_state_path is not None and not explicit_state:
+        state_path = matched_state_path
+    store = TaskStateStore(state_path)
 
     policy = load_policy(policy_file=args.policy_file)
     if not policy.get("enabled", True):
-        debug_log("cli", "policy_blocked", {"code": "POLICY_DISABLED", "role": role_name, "mode": mode})
-        _emit_json(
+        err_msg = "策略已禁用子代理调用（policy.enabled=false，触发【插件总开关关闭】）。"
+        debug_log("cli", "policy_blocked", {"code": "POLICY_DISABLED", "limit_type": "enabled", "role": role_name, "mode": mode})
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "POLICY_DISABLED",
-                "error_message": "策略已禁用子代理调用（policy.json 中 enabled=false）。",
-            }
+                "limit_type": "enabled",
+                "recovery_scope": get_recovery_scope("POLICY_DISABLED", "enabled"),
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_DISABLED", err_msg, limit_type="enabled"),
+            },
+            output_file,
         )
         return 2
 
     allowed_modes = policy.get("allowed_modes", ["read-only", "workspace-write", "danger-full-access"])
     if mode not in allowed_modes:
-        debug_log("cli", "policy_blocked", {"code": "POLICY_MODE_DENIED", "mode": mode, "allowed_modes": allowed_modes})
-        _emit_json(
+        err_msg = f"权限模式 '{mode}' 不在策略允许列表 {allowed_modes} 内（触发【沙箱权限模式限制】）。"
+        debug_log("cli", "policy_blocked", {"code": "POLICY_MODE_DENIED", "limit_type": "allowed_modes", "mode": mode})
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "POLICY_MODE_DENIED",
-                "error_message": f"权限模式 '{mode}' 不在策略允许列表 {allowed_modes} 内。",
-            }
+                "limit_type": "allowed_modes",
+                "recovery_scope": get_recovery_scope("POLICY_MODE_DENIED", "allowed_modes"),
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_MODE_DENIED", err_msg, limit_type="allowed_modes"),
+            },
+            output_file,
         )
         return 2
 
     if task_name:
         saved_state = store.get(task_name)
-        max_turns = int(policy.get("max_turns_per_task", 8))
+        max_turns = int(policy.get("max_turns_per_task", 12))
         if saved_state and int(saved_state.get("turns", 0)) >= max_turns:
-            _emit_json(
+            err_msg = (
+                f"任务 '{task_name}' 已达【单任务最大续接轮次上限】"
+                f" ({int(saved_state.get('turns', 0))}/{max_turns})，已触发熔断。"
+            )
+            _emit_result(
                 {
                     "status": "error",
                     "error_code": "POLICY_MAX_TURNS_EXCEEDED",
-                    "error_message": f"任务 '{task_name}' 已达策略最大轮次上限 ({max_turns})。",
+                    "limit_type": "max_turns_per_task",
+                    "recovery_scope": get_recovery_scope("POLICY_MAX_TURNS_EXCEEDED", "max_turns_per_task"),
+                    "error_message": err_msg,
+                    "primary_agent_tip": build_primary_agent_tip("POLICY_MAX_TURNS_EXCEEDED", err_msg, limit_type="max_turns_per_task"),
                     "task_name": task_name,
                     "turns": int(saved_state.get("turns", 0)),
-                }
+                },
+                output_file,
             )
             return 2
 
@@ -413,41 +544,57 @@ def _execute_delegation(
     daily_token_limit = int(policy.get("daily_token_limit", 0))
     daily_call_limit = int(policy.get("daily_call_limit", 0))
     daily_cost_limit = float(policy.get("daily_cost_limit_cny", 0.0))
+    eff_tokens = int(today_summary.get("effective_tokens") or (today_summary["input_tokens"] + today_summary["output_tokens"]))
 
-    if limit_mode == "tokens" and daily_token_limit > 0 and today_summary["total_tokens"] >= daily_token_limit:
-        _emit_json(
+    if limit_mode == "tokens" and daily_token_limit > 0 and eff_tokens >= daily_token_limit:
+        err_msg = (
+            f"已达【每日有效 Token 上限】熔断：今日有效消耗 {eff_tokens:,} tokens "
+            f"(input+output，不含缓存) >= 上限 {daily_token_limit:,} tokens。"
+        )
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "POLICY_DAILY_LIMIT_EXCEEDED",
-                "error_message": (
-                    f"今日 Token 消耗 ({today_summary['total_tokens']}) "
-                    f"已达策略每日上限 ({daily_token_limit})。"
-                ),
-            }
+                "limit_type": "daily_token_limit",
+                "recovery_scope": "session",
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_token_limit"),
+            },
+            output_file,
         )
         return 2
     if daily_call_limit > 0 and today_summary["calls"] >= daily_call_limit:
-        _emit_json(
+        err_msg = (
+            f"已达【每日调用次数上限】熔断：今日已调用 {today_summary['calls']} 次 "
+            f">= 上限 {daily_call_limit} 次。"
+        )
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "POLICY_DAILY_LIMIT_EXCEEDED",
-                "error_message": (
-                    f"今日调用次数 ({today_summary['calls']}) "
-                    f"已达策略每日上限 ({daily_call_limit})。"
-                ),
-            }
+                "limit_type": "daily_call_limit",
+                "recovery_scope": "session",
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_call_limit"),
+            },
+            output_file,
         )
         return 2
     if limit_mode == "cost" and daily_cost_limit > 0 and today_summary["cost_cny"] >= daily_cost_limit:
-        _emit_json(
+        err_msg = (
+            f"已达【每日费用上限 (CNY)】熔断：今日预估费用 ¥{today_summary['cost_cny']:.2f} "
+            f">= 上限 ¥{daily_cost_limit:.2f}。"
+        )
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "POLICY_DAILY_LIMIT_EXCEEDED",
-                "error_message": (
-                    f"今日预估费用 (¥{today_summary['cost_cny']:.4f}) "
-                    f"已达策略每日上限 (¥{daily_cost_limit:.2f})。"
-                ),
-            }
+                "limit_type": "daily_cost_limit_cny",
+                "recovery_scope": "session",
+                "error_message": err_msg,
+                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_cost_limit_cny"),
+            },
+            output_file,
         )
         return 2
 
@@ -459,16 +606,25 @@ def _execute_delegation(
         adapter = get_adapter(str(provider_cfg.get("adapter") or "dsh"))
     except ValueError as exc:
         debug_log("cli", "invalid_provider", {"provider": args.provider, "error": str(exc)})
-        _emit_json(
+        _emit_result(
             {
                 "status": "error",
                 "error_code": "INVALID_PROVIDER",
+                "recovery_scope": "session",
                 "error_message": str(exc),
-            }
+                "primary_agent_tip": build_primary_agent_tip("INVALID_PROVIDER", str(exc)),
+            },
+            output_file,
         )
         return 2
 
     model_name = str(args.model or provider_cfg.get("model") or "deepseek-flash")
+    policy_max_dur = int(policy.get("max_call_duration_sec", 600))
+    call_timeout = int(args.timeout) if args.timeout is not None else (policy_max_dur if policy_max_dur > 0 else int(defaults.get("timeout_sec", 600)))
+    if policy_max_dur > 0 and (call_timeout <= 0 or call_timeout > policy_max_dur):
+        call_timeout = policy_max_dur
+    idle_timeout = int(policy.get("idle_timeout_sec", 180))
+
     debug_log(
         "cli",
         "delegation_start",
@@ -479,6 +635,8 @@ def _execute_delegation(
             "model": model_name,
             "role": role_name,
             "mode": mode,
+            "timeout": call_timeout,
+            "idle_timeout": idle_timeout,
             "task_name": task_name or "ad-hoc",
         },
     )
@@ -490,11 +648,37 @@ def _execute_delegation(
     )
 
     env, _source, env_path = load_env_vars(args.env_file)
-    log_dir = (
-        Path(args.log_dir).resolve()
-        if args.log_dir
-        else (workdir / str(defaults.get("log_dir_name", ".zero-g-logs")))
-    )
+
+    cancel_event = threading.Event()
+    prev_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            cancel_event.set()
+
+        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+            if sig is not None:
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_sig)
+                except (OSError, ValueError):
+                    pass
+
+    def _on_session_id(sid: str, log_path_str: str) -> None:
+        if task_name:
+            store.upsert_session(
+                task_name=task_name,
+                session_id=sid,
+                role=role_name,
+                mode=mode,
+                last_log=log_path_str,
+            )
+
+    def _on_progress(step: int, elapsed: float, live_eff: int) -> None:
+        if getattr(args, "progress", False):
+            sys.stderr.write(
+                f"[zero-g] task={task_name or 'ad-hoc'} step={step} elapsed={elapsed}s eff_tokens={live_eff}\n"
+            )
+            sys.stderr.flush()
 
     req = ExecutionRequest(
         workdir=workdir,
@@ -504,21 +688,53 @@ def _execute_delegation(
         patch_paths=args.patch,
         session_id=session_id,
         log_dir=log_dir,
-        timeout=args.timeout,
+        timeout=call_timeout,
+        idle_timeout=idle_timeout,
         max_chars=args.max_chars,
         env_file_path=env_path,
         task_name=task_name,
         role=role_name,
         model_override=args.model,
+        on_session_id=_on_session_id if task_name else None,
+        on_progress=_on_progress if getattr(args, "progress", False) else None,
+        cancel_event=cancel_event,
     )
-    exec_result = adapter.execute(req, provider_cfg, env)
+    try:
+        exec_result = adapter.execute(req, provider_cfg, env)
+    finally:
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
+
     result = exec_result.to_dict()
+    if result.get("status") != "ok":
+        if not result.get("recovery_scope"):
+            result["recovery_scope"] = get_recovery_scope(
+                str(result.get("error_code") or "SUBAGENT_ERROR"),
+                result.get("limit_type"),
+            )
+        if not result.get("primary_agent_tip"):
+            result["primary_agent_tip"] = build_primary_agent_tip(
+                str(result.get("error_code") or "SUBAGENT_ERROR"),
+                str(result.get("error_message") or ""),
+                limit_type=result.get("limit_type"),
+            )
     cost_info = calculate_cost(result["usage"], model=model_name, pricing_cfg=pricing_cfg)
     result["provider_id"] = provider_id
     result["model"] = model_name
     result["role"] = role_name
     result["mode"] = mode
     result["cost"] = cost_info
+
+    save_msg_to = getattr(args, "save_message_to", None)
+    if save_msg_to:
+        msg_path = Path(save_msg_to).expanduser().resolve()
+        msg_path.parent.mkdir(parents=True, exist_ok=True)
+        full_msg = exec_result.full_final_message or exec_result.final_message or ""
+        msg_path.write_text(full_msg, encoding="utf-8")
+        result["saved_message_file"] = str(msg_path)
 
     if task_name and result.get("log_file"):
         state_entry = store.record_run(
@@ -531,9 +747,14 @@ def _execute_delegation(
         )
         result["task_name"] = task_name
         result["turns"] = state_entry["turns"]
+        result["state_file"] = str(state_path)
 
     if result.get("log_file"):
-        conv_id, conv_label = detect_conversation_meta(workdir, args.conversation_id)
+        conv_id, conv_label = detect_conversation_meta(
+            workdir,
+            args.conversation_id,
+            extra_search_dirs=[log_dir],
+        )
         append_usage_record(
             {
                 "conversation_id": conv_id,
@@ -555,7 +776,7 @@ def _execute_delegation(
             telemetry_file=args.telemetry_file,
         )
 
-    _emit_json(result)
+    _emit_result(result, output_file)
     debug_log(
         "cli",
         "delegation_end",
@@ -610,6 +831,8 @@ def build_parser(defaults: dict[str, Any]) -> argparse.ArgumentParser:
 
     p_tasks = sub.add_parser("tasks", help="List tracked task sessions under --workdir.")
     p_tasks.add_argument("--workdir", default=".", help="Working directory to inspect.")
+    p_tasks.add_argument("--log-dir", help="Log directory used when invoking read-only tasks.")
+    p_tasks.add_argument("--state-file", help="Explicit state JSON path to inspect.")
 
     p_run = sub.add_parser("run", help="Start a new subagent task.")
     _add_common_exec_args(p_run, defaults)

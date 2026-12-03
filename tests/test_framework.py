@@ -108,6 +108,12 @@ if scenario == "missing_credential":
     print(json.dumps({"type": "final", "sessionId": session_id, "reason": err, "text": ""}))
     print("dsh: MISSING_CREDENTIAL", file=sys.stderr)
     sys.exit(1)
+
+if scenario == "idle_hang":
+    import time
+    print(json.dumps({"type": "session", "sessionId": session_id, "cwd": os.getcwd()}), flush=True)
+    time.sleep(3.5)
+    sys.exit(0)
 '''
 
 
@@ -158,16 +164,20 @@ class TestUniversalPluginFramework(unittest.TestCase):
             json.dumps(
                 {
                     "enabled": True,
+                    "delegation_mode": "auto",
                     "allow_auto_delegate": True,
                     "intensity": "balanced",
                     "context_load_threshold_pct": 60,
                     "min_lines_threshold": 80,
                     "min_files_threshold": 2,
                     "min_steps_threshold": 4,
-                    "max_turns_per_task": 8,
-                    "daily_token_limit": 2000000,
-                    "daily_call_limit": 30,
-                    "daily_cost_limit_cny": 20.0,
+                    "max_turns_per_task": 12,
+                    "daily_token_limit": 30000000,
+                    "daily_call_limit": 300,
+                    "daily_cost_limit_cny": 50.0,
+                    "max_call_duration_sec": 600,
+                    "idle_timeout_sec": 180,
+                    "permission_mode": "follow-primary",
                     "allowed_modes": ["read-only", "workspace-write", "danger-full-access"],
                 }
             ),
@@ -282,6 +292,7 @@ class TestUniversalPluginFramework(unittest.TestCase):
                 "timestamp": "2026-12-01T10:00:00+08:00",
                 "conversation_id": cid,
                 "conversation_label": clabel,
+                "status": "ok",
                 "model": "deepseek-flash",
                 "usage": {"input_tokens": 100000, "output_tokens": 50000, "total_tokens": 150000},
             }
@@ -291,13 +302,43 @@ class TestUniversalPluginFramework(unittest.TestCase):
                 "timestamp": "2026-11-25T10:00:00+08:00",
                 "conversation_id": "conv-other",
                 "conversation_label": "对话02",
+                "status": "ok",
                 "model": "deepseek-chat",
                 "usage": {"input_tokens": 200000, "output_tokens": 100000, "total_tokens": 300000},
             }
         )
         summary = summarize_usage(load_usage_records(), today="2026-12-01")
         self.assertEqual(summary["today"]["calls"], 1)
+        self.assertEqual(summary["today"]["effective_tokens"], 150000)
+        self.assertEqual(summary["today"]["estimated_saved_main_output_tokens"], int(round(50000 * 0.85)))
         self.assertEqual(summary["this_week"]["calls"], 1)
+
+        # Failed/timeout call must record effective_tokens > 0 in JSONL and add 0 to estimated_saved_main_output_tokens
+        ro_repo = self.root / "external_ro_repo"
+        ro_repo.mkdir()
+        ro_logs = conv_dir / "logs"
+        append_usage_record(
+            {
+                "timestamp": "2026-12-01T12:00:00+08:00",
+                "conversation_id": cid,
+                "conversation_label": cid,
+                "status": "timeout",
+                "workdir": str(ro_repo),
+                "log_file": str(ro_logs / "dsh_mock.jsonl"),
+                "usage": {"input_tokens": 20000, "output_tokens": 10000, "cache_read_tokens": 90000, "total_tokens": 120000},
+            }
+        )
+        loaded_recs = load_usage_records()
+        self.assertEqual(loaded_recs[-1]["usage"]["effective_tokens"], 30000)
+        self.assertIn("对话09", loaded_recs[-1]["conversation_label"])
+        summary_after = summarize_usage(loaded_recs, today="2026-12-01")
+        self.assertEqual(summary_after["today"]["calls"], 2)
+        self.assertEqual(summary_after["today"]["effective_tokens"], 180000)
+        self.assertEqual(summary_after["today"]["estimated_saved_main_output_tokens"], int(round(50000 * 0.85)))
+
+        cid2, clabel2 = detect_conversation_meta(ro_repo, extra_search_dirs=[ro_logs])
+        self.assertEqual(cid2, cid)
+        self.assertIn("对话09", clabel2)
         self.assertEqual(summary["this_month"]["calls"], 1)
         self.assertEqual(summary["all_time"]["calls"], 2)
         self.assertEqual(len(summary["by_conversation"]), 2)
@@ -395,38 +436,192 @@ class TestUniversalPluginFramework(unittest.TestCase):
 
     def test_daily_cost_limit_circuit_breaker_and_presets(self) -> None:
         self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        # 1) Cache-heavy usage (15M cache_read, only 1M effective input+output) must NOT trip conservative 10M effective token cap
+        append_usage_record(
+            {
+                "model": "deepseek-flash",
+                "usage": {
+                    "input_tokens": 500_000,
+                    "output_tokens": 500_000,
+                    "cache_read_tokens": 15_000_000,
+                    "total_tokens": 16_000_000,
+                },
+            }
+        )
+        apply_policy_preset("conservative")
+        con_pol = load_policy()
+        self.assertEqual(con_pol["daily_cost_limit_cny"], 20.0)
+        self.assertEqual(con_pol["daily_token_limit"], 10_000_000)
+        self.assertEqual(con_pol["daily_call_limit"], 100)
+        self.assertEqual(con_pol["delegation_mode"], "auto")
+        self.assertEqual(con_pol["max_call_duration_sec"], 300)
+        self.assertEqual(con_pol["idle_timeout_sec"], 120)
+        self.assertEqual(con_pol["context_load_threshold_pct"], 75)
+
+        save_policy({**con_pol, "daily_limit_mode": "tokens"})
+        rc_cache_ok, _res_cache_ok = self.run_cli(["run", "--workdir", str(self.workdir), "--task", "高缓存命中不应误触发有效Token熔断"])
+        self.assertEqual(rc_cache_ok, 0)
+
+        # 2) Exceeding effective token limit (input+output >= 10M) trips daily_token_limit with primary_agent_tip
         append_usage_record(
             {
                 "model": "deepseek-chat",
-                "usage": {"input_tokens": 1_000_000, "output_tokens": 2_000_000, "total_tokens": 3_000_000},
+                "usage": {"input_tokens": 5_000_000, "output_tokens": 5_000_000, "total_tokens": 10_000_000},
             }
         )
-        # Cost > 5 CNY; conservative limit = 5 CNY (daily_limit_mode=cost)
-        apply_policy_preset("conservative")
-        self.assertEqual(load_policy()["daily_cost_limit_cny"], 5.0)
-        self.assertEqual(load_policy()["daily_limit_mode"], "cost")
-        self.assertEqual(load_policy()["context_load_threshold_pct"], 75)
-        rc, res = self.run_cli(["run", "--workdir", str(self.workdir), "--task", "应被费用熔断"])
-        self.assertEqual(rc, 2)
-        self.assertEqual(res["error_code"], "POLICY_DAILY_LIMIT_EXCEEDED")
-
-        # Switching preset preserves daily_limit_mode ("cost" stays "cost"; "tokens" stays "tokens")
-        apply_policy_preset("balanced")
-        self.assertEqual(load_policy()["context_load_threshold_pct"], 60)
-        apply_policy_preset("aggressive")
-        self.assertEqual(load_policy()["context_load_threshold_pct"], 40)
-        self.assertEqual(load_policy()["daily_limit_mode"], "cost")
-        self.assertEqual(load_policy()["daily_cost_limit_cny"], 50.0)
-        rc_ok, _res_ok = self.run_cli(["run", "--workdir", str(self.workdir), "--task", "按金额未超50元不应被3M token阻断"])
-        self.assertEqual(rc_ok, 0)
-
-        # In tokens mode, high token cap permits while cost cap is ignored; low token cap blocks
-        save_policy({**load_policy(), "daily_limit_mode": "tokens", "daily_token_limit": 2_500_000, "daily_cost_limit_cny": 1.0})
-        apply_policy_preset("balanced")
-        self.assertEqual(load_policy()["daily_limit_mode"], "tokens")
-        rc_tok, res_tok = self.run_cli(["run", "--workdir", str(self.workdir), "--task", "应被Token上限熔断"])
+        rc_tok, res_tok = self.run_cli(["run", "--workdir", str(self.workdir), "--task", "应被有效Token上限熔断"])
         self.assertEqual(rc_tok, 2)
         self.assertEqual(res_tok["error_code"], "POLICY_DAILY_LIMIT_EXCEEDED")
+        self.assertEqual(res_tok["limit_type"], "daily_token_limit")
+        self.assertIn("每日有效 Token 上限", res_tok["primary_agent_tip"])
+
+        # 3) Cost limit breaker returns explicit limit_type=daily_cost_limit_cny and primary_agent_tip
+        append_usage_record(
+            {
+                "model": "deepseek-chat",
+                "usage": {"input_tokens": 2_000_000, "output_tokens": 5_000_000, "total_tokens": 7_000_000},
+            }
+        )
+        save_policy({**load_policy(), "daily_limit_mode": "cost"})
+        apply_policy_preset("conservative")
+        self.assertEqual(load_policy()["daily_limit_mode"], "cost")
+        rc_cost, res_cost = self.run_cli(["run", "--workdir", str(self.workdir), "--task", "应被费用上限熔断"])
+        self.assertEqual(rc_cost, 2)
+        self.assertEqual(res_cost["error_code"], "POLICY_DAILY_LIMIT_EXCEEDED")
+        self.assertEqual(res_cost["limit_type"], "daily_cost_limit_cny")
+        self.assertIn("每日费用上限", res_cost["primary_agent_tip"])
+
+        # 4) Balanced (50 CNY / 30M / 300 calls / 600s / 180s) & Aggressive (unlimited / 900s / 240s)
+        apply_policy_preset("balanced")
+        bal_pol = load_policy()
+        self.assertEqual(bal_pol["daily_cost_limit_cny"], 50.0)
+        self.assertEqual(bal_pol["daily_token_limit"], 30_000_000)
+        self.assertEqual(bal_pol["daily_call_limit"], 300)
+        self.assertEqual(bal_pol["max_call_duration_sec"], 600)
+        self.assertEqual(bal_pol["idle_timeout_sec"], 180)
+
+        apply_policy_preset("aggressive")
+        agg_pol = load_policy()
+        self.assertEqual(agg_pol["context_load_threshold_pct"], 40)
+        self.assertEqual(agg_pol["daily_limit_mode"], "cost")
+        self.assertEqual(agg_pol["daily_cost_limit_cny"], 0.0)
+        self.assertEqual(agg_pol["daily_token_limit"], 0)
+        self.assertEqual(agg_pol["daily_call_limit"], 0)
+        self.assertEqual(agg_pol["max_call_duration_sec"], 900)
+        self.assertEqual(agg_pol["idle_timeout_sec"], 240)
+        rc_agg, _res_agg = self.run_cli(["run", "--workdir", str(self.workdir), "--task", "激进档无上限放行"])
+        self.assertEqual(rc_agg, 0)
+
+        # 5) delegation_mode <-> allow_auto_delegate sync & permission_mode -> allowed_modes mapping
+        thresh_pol = save_policy({**agg_pol, "delegation_mode": "threshold", "permission_mode": "read-only"})
+        self.assertFalse(thresh_pol["allow_auto_delegate"])
+        self.assertEqual(thresh_pol["allowed_modes"], ["read-only"])
+        rc_ro, res_ro = self.run_cli(
+            ["run", "--workdir", str(self.workdir), "--mode", "workspace-write", "--task", "只读模式下禁止写入"]
+        )
+        self.assertEqual(rc_ro, 2)
+        self.assertEqual(res_ro["error_code"], "POLICY_MODE_DENIED")
+        self.assertEqual(res_ro["recovery_scope"], "session")
+
+        # Read-only run must NOT pollute source workdir with .zero-g-state.json or .zero-g-logs, yet resume must work
+        clean_ro_dir = self.root / "clean_ro_src"
+        clean_ro_dir.mkdir()
+        ro_log_dir = self.root / "ro_conv_logs"
+        rc_ro_clean, res_ro_clean = self.run_cli(
+            [
+                "run",
+                "--workdir",
+                str(clean_ro_dir),
+                "--task-name",
+                "ro-clean-check",
+                "--role",
+                "researcher",
+                "--mode",
+                "read-only",
+                "--log-dir",
+                str(ro_log_dir),
+                "--task",
+                "只读调研不污染源目录",
+            ]
+        )
+        self.assertEqual(rc_ro_clean, 0)
+        self.assertEqual(list(clean_ro_dir.iterdir()), [])
+        self.assertTrue((ro_log_dir / ".zero-g-state.json").is_file())
+        rc_ro_res, res_ro_res = self.run_cli(
+            [
+                "resume",
+                "--workdir",
+                str(clean_ro_dir),
+                "--task-name",
+                "ro-clean-check",
+                "--log-dir",
+                str(ro_log_dir),
+                "--task",
+                "继续只读调研",
+            ]
+        )
+        self.assertEqual(rc_ro_res, 0)
+        self.assertEqual(res_ro_res["turns"], 2)
+        self.assertEqual(list(clean_ro_dir.iterdir()), [])
+
+        ws_pol = save_policy({**thresh_pol, "permission_mode": "workspace-write"})
+        self.assertEqual(ws_pol["allowed_modes"], ["read-only", "workspace-write"])
+        rc_ws_deny, res_ws_deny = self.run_cli(
+            ["run", "--workdir", str(self.workdir), "--mode", "danger-full-access", "--task", "仅工作区模式下禁止完全访问"]
+        )
+        self.assertEqual(rc_ws_deny, 2)
+        self.assertEqual(res_ws_deny["error_code"], "POLICY_MODE_DENIED")
+
+        fp_pol = save_policy({**ws_pol, "delegation_mode": "auto", "permission_mode": "follow-primary"})
+        self.assertTrue(fp_pol["allow_auto_delegate"])
+        self.assertEqual(fp_pol["allowed_modes"], ["read-only", "workspace-write", "danger-full-access"])
+
+        # 6) --output-file and --save-message-to write UTF-8 files with full untruncated content
+        out_json = self.root / "out" / "long_res.json"
+        out_md = self.root / "out" / "long_msg.md"
+        os.environ["MOCK_SCENARIO"] = "long_output"
+        rc_long, res_long = self.run_cli(
+            [
+                "run",
+                "--workdir",
+                str(self.workdir),
+                "--max-chars",
+                "80",
+                "--output-file",
+                str(out_json),
+                "--save-message-to",
+                str(out_md),
+                "--task",
+                "超长输出落盘",
+            ]
+        )
+        os.environ.pop("MOCK_SCENARIO", None)
+        self.assertEqual(rc_long, 0)
+        self.assertLessEqual(len(res_long["final_message"]), 80)
+        self.assertTrue(out_json.is_file())
+        self.assertTrue(out_md.is_file())
+        self.assertEqual(len(out_md.read_text(encoding="utf-8")), 600)
+        self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["saved_message_file"], str(out_md.resolve()))
+
+        # 7) Idle no-output timeout aborts cleanly, keeps live log + early session_id, and returns task-scoped tip
+        save_policy({**load_policy(), "idle_timeout_sec": 1})
+        os.environ["MOCK_SCENARIO"] = "idle_hang"
+        rc_idle, res_idle = self.run_cli(
+            ["run", "--workdir", str(self.workdir), "--task-name", "idle-hang-task", "--task", "模拟子代理卡死无输出"]
+        )
+        os.environ.pop("MOCK_SCENARIO", None)
+        self.assertEqual(rc_idle, 1)
+        self.assertEqual(res_idle["status"], "timeout")
+        self.assertEqual(res_idle["error_code"], "SUBAGENT_IDLE_TIMEOUT")
+        self.assertEqual(res_idle["limit_type"], "idle_timeout_sec")
+        self.assertEqual(res_idle["recovery_scope"], "task")
+        self.assertTrue(res_idle["session_id"])
+        self.assertTrue(Path(res_idle["log_file"]).is_file())
+        live_log = Path(res_idle["log_file"]).read_text(encoding="utf-8")
+        self.assertIn("delegate_meta", live_log)
+        self.assertIn('"type": "session"', live_log)
+        self.assertIn("无输出空闲超时", res_idle["primary_agent_tip"])
+        self.assertIn("ZERO-G 任务超时提示", res_idle["primary_agent_tip"])
 
     def test_export_mcp_config_and_mcp_server_tools(self) -> None:
         rc_exp, exp = self.run_cli(["export-mcp-config", "--host", "all"])
@@ -449,6 +644,12 @@ class TestUniversalPluginFramework(unittest.TestCase):
         self.assertIn("Control Panel", html)
         self.assertIn("calMonths", html)
         self.assertIn("contextLoadInput", html)
+        self.assertIn("maxDurationInput", html)
+        self.assertIn("idleTimeoutInput", html)
+        self.assertIn("delegateModeAutoBtn", html)
+        self.assertIn("delegateModeThresholdBtn", html)
+        self.assertIn("thresholdFieldsGroup", html)
+        self.assertIn("lblModeFollowPrimary", html)
         self.assertIn("currencyToggleBtn", html)
         self.assertIn("settings-tools-row", html)
         self.assertIn("对话消耗统计", html)
@@ -461,6 +662,10 @@ class TestUniversalPluginFramework(unittest.TestCase):
         self.assertIn("策略配置", html)
         self.assertIn("插件开关", html)
         self.assertIn("繁體中文", html)
+        self.assertNotIn("(`allow_auto_delegate`)", html)
+        self.assertNotIn("switchAutoText", html)
+        self.assertNotIn("modesHelpToggleBtn", html)
+        self.assertNotIn("modesHelpBox", html)
         self.assertNotIn("tabBtnControlPanel", html)
         self.assertNotIn("configPathHint", html)
         self.assertNotIn("debugLogPathHint", html)
@@ -485,7 +690,7 @@ class TestUniversalPluginFramework(unittest.TestCase):
         self.assertEqual(res_open.structuredContent["usage"]["recent"], [])
         self.assertIn("settings", res_open.structuredContent)
         self.assertIn("debug_log_file", res_open.structuredContent)
-        self.assertEqual(res_open.structuredContent["settings"]["ui"]["language"], "zh-CN")
+        self.assertIn(res_open.structuredContent["settings"]["ui"]["language"], ("zh-CN", "zh-TW", "en-US"))
 
         # Verify DEBUG mode off writes nothing, and enabled writes sanitized diagnostic logs
         self.assertFalse(debug_log("test", "should_skip", {"api_key": "sk-secret"}))
@@ -572,6 +777,12 @@ class TestUniversalPluginFramework(unittest.TestCase):
 
         res_pre = app_apply_preset("balanced")
         self.assertEqual(res_pre.structuredContent["policy"]["intensity"], "balanced")
+        self.assertIn("已切换为「均衡」策略", res_pre.content[0].text)
+
+        app_update_settings({"language": "en-US"}, enabled=True)
+        res_pre_en = app_apply_preset("balanced")
+        self.assertIn("Switched to Balanced preset", res_pre_en.content[0].text)
+        app_update_settings({"language": "zh-CN"}, enabled=True)
 
     def test_acp_server_initialize_and_status(self) -> None:
         self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
