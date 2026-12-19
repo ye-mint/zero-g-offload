@@ -17,8 +17,12 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from zero_g_offload.adapters import ExecutionRequest, build_primary_agent_tip, get_adapter  # noqa: E402
-from zero_g_offload.cli import build_doctor_report  # noqa: E402
+from zero_g_offload import __version__  # noqa: E402
+from zero_g_offload.adapters import (  # noqa: E402
+    ExecutionRequest,
+    get_adapter,
+)
+from zero_g_offload.cli import _resolve_state_and_log_paths, build_doctor_report  # noqa: E402
 from zero_g_offload.config import (  # noqa: E402
     load_defaults,
     load_env_vars,
@@ -26,9 +30,10 @@ from zero_g_offload.config import (  # noqa: E402
     load_roles,
 )
 from zero_g_offload.debug_log import debug_log  # noqa: E402
+from zero_g_offload.policy_guard import evaluate_policy_guard  # noqa: E402
 from zero_g_offload.pricing import calculate_cost, load_pricing  # noqa: E402
 from zero_g_offload.prompts import build_prompt  # noqa: E402
-from zero_g_offload.providers import get_provider  # noqa: E402
+from zero_g_offload.providers import get_provider, is_local_free_provider  # noqa: E402
 from zero_g_offload.telemetry import (  # noqa: E402
     append_usage_record,
     detect_conversation_meta,
@@ -37,7 +42,7 @@ from zero_g_offload.telemetry import (  # noqa: E402
 )
 
 ACP_PROTOCOL_VERSION = 1
-SERVER_INFO = {"name": "zero-g-offload", "version": "3.1.0"}
+SERVER_INFO = {"name": "zero-g-offload", "version": __version__}
 
 
 def _extract_prompt_text(params: dict[str, Any]) -> str:
@@ -142,16 +147,6 @@ class AcpDispatcher:
             raise ValueError("Empty prompt")
 
         policy = load_policy()
-        if not policy.get("enabled", True):
-            err_msg = "策略已禁用子代理调用（policy.enabled=false，触发【插件总开关关闭】）。"
-            return {
-                "stopReason": "refusal",
-                "error": "POLICY_DISABLED",
-                "limit_type": "enabled",
-                "error_message": err_msg,
-                "primary_agent_tip": build_primary_agent_tip("POLICY_DISABLED", err_msg, limit_type="enabled"),
-            }
-
         roles = load_roles()
         defaults = load_defaults()
         role_name = str(params.get("role") or defaults.get("default_role", "coder"))
@@ -159,68 +154,49 @@ class AcpDispatcher:
             raise ValueError(f"Unknown role: {role_name}")
         role_cfg = roles[role_name]
         mode = str(params.get("mode") or role_cfg.get("mode") or defaults.get("default_mode", "workspace-write"))
-        if mode not in policy.get("allowed_modes", []):
-            err_msg = f"权限模式 '{mode}' 不在策略允许列表 {policy.get('allowed_modes', [])} 内（触发【沙箱权限模式限制】）。"
-            return {
-                "stopReason": "refusal",
-                "error": "POLICY_MODE_DENIED",
-                "limit_type": "allowed_modes",
-                "error_message": err_msg,
-                "primary_agent_tip": build_primary_agent_tip("POLICY_MODE_DENIED", err_msg, limit_type="allowed_modes"),
-            }
 
         pricing_cfg = load_pricing()
         today_summary = summarize_usage(load_usage_records(), pricing_cfg=pricing_cfg)["today"]
-        limit_mode = str(policy.get("daily_limit_mode") or "cost").strip().lower()
-        daily_token_limit = int(policy.get("daily_token_limit", 0))
-        daily_call_limit = int(policy.get("daily_call_limit", 0))
-        daily_cost_limit = float(policy.get("daily_cost_limit_cny", 0.0))
-        eff_tokens = int(today_summary.get("effective_tokens") or (today_summary["input_tokens"] + today_summary["output_tokens"]))
-
-        if limit_mode == "tokens" and daily_token_limit > 0 and eff_tokens >= daily_token_limit:
-            err_msg = f"已达【每日有效 Token 上限】熔断：{eff_tokens:,} >= {daily_token_limit:,}。"
+        policy_block = evaluate_policy_guard(policy, today_summary, mode=mode)
+        if policy_block is not None:
             return {
                 "stopReason": "refusal",
-                "error": "POLICY_DAILY_LIMIT_EXCEEDED",
-                "limit_type": "daily_token_limit",
-                "error_message": err_msg,
-                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_token_limit"),
-            }
-        if daily_call_limit > 0 and today_summary["calls"] >= daily_call_limit:
-            err_msg = f"已达【每日调用次数上限】熔断：{today_summary['calls']} >= {daily_call_limit}。"
-            return {
-                "stopReason": "refusal",
-                "error": "POLICY_DAILY_LIMIT_EXCEEDED",
-                "limit_type": "daily_call_limit",
-                "error_message": err_msg,
-                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_call_limit"),
-            }
-        if limit_mode == "cost" and daily_cost_limit > 0 and today_summary["cost_cny"] >= daily_cost_limit:
-            err_msg = f"已达【每日费用上限 (CNY)】熔断：¥{today_summary['cost_cny']:.2f} >= ¥{daily_cost_limit:.2f}。"
-            return {
-                "stopReason": "refusal",
-                "error": "POLICY_DAILY_LIMIT_EXCEEDED",
-                "limit_type": "daily_cost_limit_cny",
-                "error_message": err_msg,
-                "primary_agent_tip": build_primary_agent_tip("POLICY_DAILY_LIMIT_EXCEEDED", err_msg, limit_type="daily_cost_limit_cny"),
+                "error": policy_block["error_code"],
+                "limit_type": policy_block["limit_type"],
+                "recovery_scope": policy_block["recovery_scope"],
+                "error_message": policy_block["error_message"],
+                "primary_agent_tip": policy_block["primary_agent_tip"],
             }
 
         provider_id, provider_cfg = get_provider(params.get("provider") or sess.get("provider"))
         adapter = get_adapter(str(provider_cfg.get("adapter") or "dsh"))
         model_name = str(params.get("model") or provider_cfg.get("model") or "deepseek-flash")
+        is_local_free = is_local_free_provider(provider_cfg, provider_id)
 
         policy_max_dur = int(policy.get("max_call_duration_sec", 600))
         call_timeout = policy_max_dur if policy_max_dur > 0 else int(defaults.get("timeout_sec", 600))
         idle_timeout = int(policy.get("idle_timeout_sec", 180))
 
         env, _src, env_path = load_env_vars()
-        prompt = build_prompt(task_text, role_cfg=role_cfg, is_resume=bool(sess.get("subagent_session_id")))
+        _state_path, log_dir = _resolve_state_and_log_paths(
+            workdir,
+            mode,
+            defaults,
+            explicit_state_file=None,
+            explicit_log_dir=params.get("log_dir"),
+        )
+        prompt = build_prompt(
+            task_text,
+            role_cfg=role_cfg,
+            is_resume=bool(sess.get("subagent_session_id")),
+            mode=mode,
+        )
         req = ExecutionRequest(
             workdir=workdir,
             prompt=prompt,
             mode=mode,
             session_id=sess.get("subagent_session_id"),
-            log_dir=workdir / str(defaults.get("log_dir_name", ".zero-g-logs")),
+            log_dir=log_dir,
             timeout=call_timeout,
             idle_timeout=idle_timeout,
             max_chars=int(defaults.get("max_chars", 2500)),
@@ -231,19 +207,25 @@ class AcpDispatcher:
         debug_log("acp", "session_prompt_start", {"sessionId": sid, "provider": provider_id, "model": model_name})
         exec_res = adapter.execute(req, provider_cfg, env)
         res_dict = exec_res.to_dict()
-        cost_info = calculate_cost(res_dict["usage"], model=model_name, pricing_cfg=pricing_cfg)
+        cost_info = calculate_cost(
+            res_dict["usage"],
+            model=model_name,
+            pricing_cfg=pricing_cfg,
+            is_local_free=is_local_free,
+        )
 
         if sid and res_dict.get("session_id"):
             sess["subagent_session_id"] = res_dict["session_id"]
 
         if res_dict.get("log_file"):
-            cid, clabel = detect_conversation_meta(workdir)
+            cid, clabel = detect_conversation_meta(workdir, extra_search_dirs=[log_dir])
             append_usage_record(
                 {
                     "conversation_id": cid,
                     "conversation_label": clabel,
                     "provider_id": provider_id,
                     "model": model_name,
+                    "is_local_free": is_local_free,
                     "session_id": res_dict.get("session_id"),
                     "workdir": str(workdir),
                     "task_name": sid or "acp-task",
@@ -267,7 +249,7 @@ class AcpDispatcher:
             "usage": res_dict["usage"],
             "cost": cost_info,
         }
-        for extra_key in ("error_code", "error_message", "limit_type", "primary_agent_tip"):
+        for extra_key in ("error_code", "error_message", "limit_type", "recovery_scope", "primary_agent_tip"):
             if res_dict.get(extra_key):
                 resp[extra_key] = res_dict[extra_key]
         return resp

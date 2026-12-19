@@ -17,6 +17,7 @@ description: >-
   - **Activity Monitor & Conversation Usage**: 5-dimension tracking with month-annotated calendar heatmap, `mm/dd-mm/dd` week ranges, 2-decimal pricing, and optional per-call details.
   - **Model Management & Policy Config**: 15 verified vendor presets + custom API modal, 3 policy presets, and Custom Policy modal with `context_load_threshold_pct` and automatic Token/Cost conversion.
   - **Settings (`⚙`)**: Plugin master switch, `zh-CN` / `zh-TW` / `en-US` language switch, auto-refresh interval, per-call detail toggle, sanitized `DEBUG` diagnostic log (`data/debug.log`), config editor, and Environment Test.
+- **Compact LLM-Visible MCP Tools**: Call `get_offload_status` (preflight readiness, active provider, remaining quota, and mode checks) or `get_usage_summary` (today / week / month / all-time cost & token breakdown) without loading full dashboard HTML.
 - **ACP JSON-RPC Server (Zed / JetBrains / ACP hosts)**:
   `$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/acp_server/server.py`
 - **Unified CLI Entrypoint**:
@@ -50,4 +51,9 @@ python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_of
 python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" resume `
   --workdir "<workdir>" --task-name "<task-name>" --log-dir "<conv_logs_dir>" `
   --task "<incremental instruction>" --output-file "<resume_result.json>"
+
+# Dry-run preflight, parallel batch runner, and historical JSONL telemetry import
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" run --workdir "<workdir>" --role researcher --task "Check readiness" --dry-run
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" batch --spec "<batch.json>" --max-workers 3 --progress
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" import-logs --logs-dir "<conv_logs_dir>"
 ```

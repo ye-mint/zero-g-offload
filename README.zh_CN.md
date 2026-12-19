@@ -47,12 +47,20 @@ Zero-G Offload 采用**主代理自主判断 + 策略硬熔断**的协同路由�
 
 在仓库根目录依次执行以下 3 步即可跑通闭环：
 
-### 1. 一键安装（Windows PowerShell 或交给 AI 自动安装）
+### 1. 一键安装（Windows / macOS / Linux 或交给 AI 自动安装）
 
+**Windows（PowerShell）：**
 ```powershell
 git clone https://github.com/ye-mint/zero-g-offload.git
 cd zero-g-offload
 powershell -ExecutionPolicy Bypass -File ./install.ps1
+```
+
+**macOS / Linux（Bash）：**
+```bash
+git clone https://github.com/ye-mint/zero-g-offload.git
+cd zero-g-offload
+chmod +x ./install.sh && ./install.sh
 ```
 
 > **新手提示**：你也可以直接让 Antigravity、Claude Code、Codex 或 Cursor 阅读 [`AGENT.md`](AGENT.md) 并回复：*“请阅读 `AGENT.md` 并帮我安装配置 Zero-G Offload。”*
@@ -78,9 +86,14 @@ python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summa
 
 # 3) 查看累计 Token 消耗与双币种费用统计
 python scripts/zero_g_offload.py usage
+
+# 4) 零消耗预检（--dry-run）、并发批处理与历史 JSONL 日志导入
+python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summarize repo" --dry-run
+python scripts/zero_g_offload.py batch --spec batch.json --max-workers 3 --progress
+python scripts/zero_g_offload.py import-logs --logs-dir .zero-g-logs
 ```
 
-在支持 MCP App 的宿主（如 Antigravity）中调用 `open_dashboard` 或从插件栏打开 **Zero-G Offload**，即可进入图形控制面板。
+在支持 MCP App 的宿主（如 Antigravity）中调用 `open_dashboard` 或从插件栏打开 **Zero-G Offload**，即可进入图形控制面板；也可直接调用轻量 MCP 工具 `get_offload_status` 与 `get_usage_summary` 获取精简状态与统计摘要。
 
 ---
 
@@ -164,7 +177,9 @@ zero-g-offload/
 ├── plugin.json                 # Antigravity 插件清单
 ├── mcp_config.json             # 内置 MCP 服务挂载配置
 ├── install.ps1                 # Windows 一键安装脚本
+├── install.sh                  # macOS/Linux 一键安装脚本
 ├── uninstall.ps1               # Windows 一键卸载脚本（支持 -KeepData 保留密钥与数据）
+├── uninstall.sh                # macOS/Linux 一键卸载脚本（支持 --keep-data 保留密钥与数据）
 ├── AGENT.md                    # 面向 AI Agent 的自动安装执行手册
 ├── README.md                   # 英文文档
 ├── README.zh_CN.md             # 简体中文文档
@@ -201,8 +216,10 @@ cd ..
 # 运行全量测试套件
 python -m unittest discover -s tests -v
 
-# 一键卸载插件（如需保留 .env 密钥和历史用量记录，可追加 -KeepData）
+# 一键卸载插件（Windows 追加 -KeepData、POSIX 追加 --keep-data 可保留 .env 与 data/）
 powershell -ExecutionPolicy Bypass -File ./uninstall.ps1
+# macOS / Linux:
+# ./uninstall.sh --keep-data
 ```
 
 ---
@@ -210,5 +227,5 @@ powershell -ExecutionPolicy Bypass -File ./uninstall.ps1
 ## 安全、局限性与开源协议
 
 - **安全边界**：所有 API 密钥仅保存在本地 `.env`（已被 `.gitignore` 忽略），开启 `DEBUG` 日志时也会自动遮罩凭据字段，绝不会写入仓库或泄露至接口响应。
-- **使用限制**：上下文负载自动下沉（`context_load_threshold_pct`）依赖宿主代理遵循 [`rules/AGENTS.md`](rules/AGENTS.md) 评估当前上下文压力；离线模式下在线汇率与模型定价自动回退为默认值 `6.7`；`install.ps1` / `uninstall.ps1` 面向 Windows PowerShell（macOS/Linux 用户可通过 `pip install mcp` 后直接运行 Python 入口）。
+- **使用限制**：上下文负载自动下沉（`context_load_threshold_pct`）依赖宿主代理遵循 [`rules/AGENTS.md`](rules/AGENTS.md) 评估当前上下文压力；离线模式下在线汇率与模型定价自动回退为默认值 `6.7`；本地 Ollama 模型自动按零费用计价同时保留 Token 统计。
 - **开源协议**：基于 [MIT License](LICENSE) 开源发布。

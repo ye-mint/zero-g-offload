@@ -16,7 +16,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from zero_g_offload.adapters import list_adapter_types  # noqa: E402
+from zero_g_offload.adapters import get_adapter, list_adapter_types  # noqa: E402
 from zero_g_offload.cli import build_doctor_report  # noqa: E402
 from zero_g_offload.config import (  # noqa: E402
     POLICY_PRESETS,
@@ -30,6 +30,7 @@ from zero_g_offload.config import (  # noqa: E402
     save_settings,
 )
 from zero_g_offload.debug_log import debug_log  # noqa: E402
+from zero_g_offload.policy_guard import compute_remaining_quota, evaluate_policy_guard  # noqa: E402
 from zero_g_offload.pricing import (  # noqa: E402
     ensure_fresh_exchange_rate,
     load_pricing,
@@ -40,6 +41,7 @@ from zero_g_offload.pricing import (  # noqa: E402
 from zero_g_offload.providers import (  # noqa: E402
     build_mcp_client_configs,
     delete_provider,
+    get_provider,
     list_providers_with_status,
     list_vendor_presets,
     set_active_provider,
@@ -226,6 +228,132 @@ def open_dashboard() -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=_summary_text(state))],
         structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="get_offload_status",
+    title="Check Zero-G Offload Status",
+    description="Return a compact preflight snapshot of readiness, active provider/model, policy thresholds, today's usage, and remaining quota without launching any subagent.",
+)
+def get_offload_status(mode: str | None = None, provider: str | None = None) -> CallToolResult:
+    """LLM-visible compact preflight tool for checking offload readiness and quota."""
+    report, _code = build_doctor_report(live=False)
+    policy = report["policy"]
+    today = report["today_usage"]
+    remaining_quota = report.get("remaining_quota") or compute_remaining_quota(policy, today)
+    policy_block = evaluate_policy_guard(policy, today, mode=mode)
+
+    checked_provider: dict[str, Any] = {
+        "id": report["active_provider"],
+        "adapter": report["active_adapter"],
+        "model": report["active_model"],
+        "ready": bool(report["provider_health"].get("ready")),
+    }
+    if provider and provider.strip() and provider.strip() != report["active_provider"]:
+        try:
+            env, _src, _env_path = load_env_vars()
+            pid, pcfg = get_provider(provider.strip())
+            phealth = get_adapter(str(pcfg.get("adapter") or "dsh")).check_health(pcfg, env)
+            checked_provider = {
+                "id": pid,
+                "adapter": pcfg.get("adapter"),
+                "model": pcfg.get("model"),
+                "ready": bool(phealth.get("ready")),
+            }
+        except ValueError as exc:
+            return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+
+    blocked = policy_block is not None
+    overall_ready = bool(checked_provider["ready"] and not blocked)
+    payload: dict[str, Any] = {
+        "ready": overall_ready,
+        "status": "ok" if overall_ready else "warning",
+        "active_provider": report["active_provider"],
+        "active_model": report["active_model"],
+        "checked_provider": checked_provider,
+        "policy_enabled": bool(policy.get("enabled", True)),
+        "delegation_mode": policy.get("delegation_mode", "auto"),
+        "intensity": policy.get("intensity", "balanced"),
+        "permission_mode": policy.get("permission_mode", "follow-primary"),
+        "allowed_modes": policy.get("allowed_modes", []),
+        "daily_limit_mode": policy.get("daily_limit_mode", "cost"),
+        "today": {
+            "calls": int(today.get("calls") or 0),
+            "steps": int(today.get("steps") or 0),
+            "effective_tokens": int(today.get("effective_tokens") or 0),
+            "total_tokens": int(today.get("total_tokens") or 0),
+            "cost_cny": float(today.get("cost_cny") or 0.0),
+            "cost_usd": float(today.get("cost_usd") or 0.0),
+        },
+        "remaining_quota": remaining_quota,
+        "blocked": blocked,
+        "policy_block": policy_block,
+        "next_step": policy_block["error_message"] if policy_block else report.get("next_step"),
+    }
+    summary_line = (
+        f"ready={overall_ready}, provider={checked_provider['id']} ({checked_provider['model']}), "
+        f"intensity={payload['intensity']}, today={payload['today']['calls']} calls / "
+        f"¥{payload['today']['cost_cny']:.2f}, blocked={blocked}"
+    )
+    debug_log("mcp", "get_offload_status", {"ready": overall_ready, "provider": checked_provider["id"], "blocked": blocked})
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary_line)],
+        structuredContent=payload,
+    )
+
+
+@mcp.tool(
+    name="get_usage_summary",
+    title="Get Zero-G Usage Summary",
+    description="Return compact token usage and dual-currency cost summary by period ('today', 'this_week', 'this_month', or 'all_time'), broken down by provider and top conversations.",
+)
+def get_usage_summary(period: str = "today", top_conversations: int = 5) -> CallToolResult:
+    """LLM-visible compact usage & cost summary tool without large calendar/preset blobs."""
+    valid_periods = ("today", "this_week", "this_month", "all_time")
+    clean_period = (period or "today").strip()
+    if clean_period not in valid_periods:
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Invalid period '{clean_period}'; choose from {', '.join(valid_periods)}.")],
+            isError=True,
+        )
+
+    top_n = max(0, min(20, int(top_conversations)))
+    pricing = ensure_fresh_exchange_rate(load_pricing())
+    usage = summarize_usage(load_usage_records(), pricing_cfg=pricing, recent_limit=0)
+    bucket = usage[clean_period]
+    convs = [
+        {
+            "conversation_id": c["conversation_id"],
+            "conversation_label": c["conversation_label"],
+            "calls": c["calls"],
+            "effective_tokens": c["effective_tokens"],
+            "total_tokens": c["total_tokens"],
+            "cost_cny": c["cost_cny"],
+            "cost_usd": c["cost_usd"],
+        }
+        for c in usage["by_conversation"][:top_n]
+    ]
+    payload = {
+        "period": clean_period,
+        "display_currency": usage["display_currency"],
+        "usd_to_cny": usage["usd_to_cny"],
+        "summary": bucket,
+        "by_provider": usage["by_provider"],
+        "top_conversations": convs,
+    }
+    cur = payload["display_currency"]
+    sym = "$" if cur == "USD" else "¥"
+    cost_val = bucket["cost_usd"] if cur == "USD" else bucket["cost_cny"]
+    line = (
+        f"period={clean_period}: {bucket['calls']} calls, "
+        f"{bucket['effective_tokens']} effective tokens ({bucket['total_tokens']} total), "
+        f"{sym}{cost_val:.2f}."
+    )
+    debug_log("mcp", "get_usage_summary", {"period": clean_period, "calls": bucket["calls"]})
+    return CallToolResult(
+        content=[TextContent(type="text", text=line)],
+        structuredContent=payload,
     )
 
 

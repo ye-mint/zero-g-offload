@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +17,20 @@ _BENIGN_TOKEN_KEYS = {
     "output_tokens",
     "cache_read_tokens",
     "cache_write_tokens",
+    "effective_tokens",
     "daily_token_limit",
     "estimated_saved_main_output_tokens",
 }
 _SECRET_WORDS = ("key", "secret", "password", "authorization", "token")
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE)
+_INLINE_KEY_RE = re.compile(r"\b(?:sk|pk|ghp|gho|AIza)[A-Za-z0-9_\-]{12,}")
+_MAX_DEBUG_LOG_BYTES = 2 * 1024 * 1024
+
+
+def _scrub_string(value: str) -> str:
+    """Mask inline Bearer tokens and common API key prefixes embedded in free text."""
+    scrubbed = _BEARER_RE.sub(r"\1***REDACTED***", value)
+    return _INLINE_KEY_RE.sub("***REDACTED***", scrubbed)
 
 
 def sanitize_debug_data(obj: Any) -> Any:
@@ -41,6 +53,8 @@ def sanitize_debug_data(obj: Any) -> Any:
         return [sanitize_debug_data(item) for item in obj]
     if isinstance(obj, tuple):
         return [sanitize_debug_data(item) for item in obj]
+    if isinstance(obj, str):
+        return _scrub_string(obj)
     return obj
 
 
@@ -70,6 +84,9 @@ def debug_log(
     try:
         target = resolve_debug_log_file(log_file)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and target.stat().st_size > _MAX_DEBUG_LOG_BYTES:
+            rotated = target.with_name(f"{target.name}.1")
+            os.replace(target, rotated)
         ts = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         payload_str = (
             " " + json.dumps(sanitize_debug_data(data), ensure_ascii=False, separators=(",", ":"))

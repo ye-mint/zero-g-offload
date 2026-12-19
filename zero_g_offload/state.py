@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .io_utils import atomic_write_text, file_lock
+
 
 class TaskStateStore:
     """Persist task-name -> session_id mappings under a working directory."""
@@ -26,10 +28,9 @@ class TaskStateStore:
         return data
 
     def _write_raw(self, data: dict[str, Any]) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(
+        atomic_write_text(
+            self.state_path,
             json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
 
     def get(self, task_name: str) -> dict[str, Any] | None:
@@ -49,20 +50,21 @@ class TaskStateStore:
         last_log: str,
     ) -> dict[str, Any]:
         """Persist session_id immediately when observed so interrupted runs remain resumable."""
-        data = self._read_raw()
-        prev = data["tasks"].get(task_name, {})
-        entry = {
-            "session_id": session_id or prev.get("session_id"),
-            "role": role,
-            "mode": mode,
-            "turns": int(prev.get("turns", 0)),
-            "status": "running",
-            "last_log": last_log,
-            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        }
-        data["tasks"][task_name] = entry
-        self._write_raw(data)
-        return entry
+        with file_lock(self.state_path):
+            data = self._read_raw()
+            prev = data["tasks"].get(task_name, {})
+            entry = {
+                "session_id": session_id or prev.get("session_id"),
+                "role": role,
+                "mode": mode,
+                "turns": int(prev.get("turns", 0)),
+                "status": "running",
+                "last_log": last_log,
+                "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+            data["tasks"][task_name] = entry
+            self._write_raw(data)
+            return entry
 
     def record_run(
         self,
@@ -74,18 +76,19 @@ class TaskStateStore:
         last_log: str,
     ) -> dict[str, Any]:
         """Insert or update a task entry after a run or resume invocation."""
-        data = self._read_raw()
-        prev = data["tasks"].get(task_name, {})
-        turns = int(prev.get("turns", 0)) + 1
-        entry = {
-            "session_id": session_id or prev.get("session_id"),
-            "role": role,
-            "mode": mode,
-            "turns": turns,
-            "status": status,
-            "last_log": last_log,
-            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        }
-        data["tasks"][task_name] = entry
-        self._write_raw(data)
-        return entry
+        with file_lock(self.state_path):
+            data = self._read_raw()
+            prev = data["tasks"].get(task_name, {})
+            turns = int(prev.get("turns", 0)) + 1
+            entry = {
+                "session_id": session_id or prev.get("session_id"),
+                "role": role,
+                "mode": mode,
+                "turns": turns,
+                "status": status,
+                "last_log": last_log,
+                "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+            data["tasks"][task_name] = entry
+            self._write_raw(data)
+            return entry

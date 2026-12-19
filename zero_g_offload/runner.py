@@ -267,6 +267,7 @@ def run_dsh_task(
     idle_timeout: int = 180,
     max_chars: int = 2500,
     env_file_path: Path | None = None,
+    api_key_env: str = "DEEPSEEK_API_KEY",
     task_name: str | None = None,
     role: str | None = None,
     on_session_id: Any = None,
@@ -422,10 +423,11 @@ def run_dsh_task(
         status = "error"
 
     if error_code == "MISSING_CREDENTIAL":
+        key_name = (api_key_env or "DEEPSEEK_API_KEY").strip() or "DEEPSEEK_API_KEY"
         env_hint = f"（推荐写入: {env_file_path}）" if env_file_path else ""
         error_message = (
             (error_message or "")
-            + f" [提示: 请设置 DEEPSEEK_API_KEY 环境变量或在 .env 文件中填写{env_hint}]"
+            + f" [提示: 请设置 {key_name} 环境变量或在 .env 文件中填写{env_hint}]"
         )
 
     result: dict[str, Any] = {

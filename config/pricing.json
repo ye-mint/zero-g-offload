@@ -1,8 +1,8 @@
 {
   "display_currency": "CNY",
-  "usd_to_cny": 6.675,
+  "usd_to_cny": 6.6806,
   "rate_source": "https://open.er-api.com/v6/latest/USD",
-  "rate_updated_at": "2026-12-03T20:54:32+08:00",
+  "rate_updated_at": "2026-12-05T22:17:13+08:00",
   "pricing_source": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
   "pricing_updated_at": "2026-12-01T22:38:35+08:00",
   "models": {

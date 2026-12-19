@@ -8,6 +8,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from .io_utils import atomic_write_text
+
 FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_DIR = FRAMEWORK_ROOT / "config"
 VALID_MODES = ("read-only", "workspace-write", "danger-full-access")
@@ -124,7 +126,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 def strip_jsonc_comments(text: str) -> str:
-    """Strip // and /* */ comments from JSONC without disturbing string literals."""
+    """Strip // comments, /* */ comments, and trailing commas from JSONC without disturbing string literals."""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -160,7 +162,41 @@ def strip_jsonc_comments(text: str) -> str:
             continue
         out.append(ch)
         i += 1
-    return "".join(out)
+
+    # Second pass: drop trailing commas immediately before '}' or ']' outside string literals.
+    no_comments = "".join(out)
+    cleaned: list[str] = []
+    m = len(no_comments)
+    i = 0
+    in_string = False
+    escape = False
+    while i < m:
+        ch = no_comments[i]
+        if in_string:
+            cleaned.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            cleaned.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < m and no_comments[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j < m and no_comments[j] in ("}", "]"):
+                i += 1
+                continue
+        cleaned.append(ch)
+        i += 1
+    return "".join(cleaned)
 
 
 def parse_dotenv(path: Path) -> dict[str, str]:
@@ -220,6 +256,19 @@ def resolve_debug_log_file(log_file: Path | str | None = None) -> Path:
     if override:
         return Path(override).expanduser().resolve()
     return FRAMEWORK_ROOT / "data" / "debug.log"
+
+
+def get_env_key_source(key_env: str, env_file: Path | str | None = None) -> str:
+    """Return 'not_required', 'env', '.env', or 'missing' for a given API key variable name."""
+    clean_key = (key_env or "").strip()
+    if not clean_key:
+        return "not_required"
+    if os.environ.get(clean_key, "").strip():
+        return "env"
+    dotenv_vars = parse_dotenv(resolve_env_file(env_file))
+    if dotenv_vars.get(clean_key, "").strip():
+        return ".env"
+    return "missing"
 
 
 def load_env_vars(
@@ -532,18 +581,16 @@ def save_settings(
     """Validate and persist unified settings.jsonc with English comments."""
     normalized = validate_and_normalize_settings(raw_settings)
     target = resolve_settings_file(config_dir=config_dir, settings_file=settings_file)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(render_settings_jsonc(normalized), encoding="utf-8")
+    atomic_write_text(target, render_settings_jsonc(normalized))
 
     if sync_legacy_policy and settings_file is None and (
         not os.environ.get("DSH_SETTINGS_FILE", "").strip()
         or os.environ.get("DSH_POLICY_FILE", "").strip()
     ):
         pol_path = resolve_policy_file(config_dir=config_dir)
-        pol_path.parent.mkdir(parents=True, exist_ok=True)
-        pol_path.write_text(
+        atomic_write_text(
+            pol_path,
             json.dumps(normalized["policy"], ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
     return normalized
 
@@ -575,10 +622,9 @@ def save_policy(
     """Validate and persist delegation policy to policy.json and settings.jsonc."""
     normalized = validate_and_normalize_policy(raw_policy)
     target = resolve_policy_file(config_dir=config_dir, policy_file=policy_file)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
+    atomic_write_text(
+        target,
         json.dumps(normalized, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
 
     if policy_file is None and not os.environ.get("DSH_POLICY_FILE", "").strip():

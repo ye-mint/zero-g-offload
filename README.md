@@ -47,12 +47,20 @@ Zero-G Offload uses **cooperative, rule-governed routing**:
 
 Run these steps from the repository root (all paths use unified `/` separators):
 
-### 1. Install (Windows One-Click or AI-Assisted)
+### 1. Install (Windows / macOS / Linux or AI-Assisted)
 
+**Windows (PowerShell):**
 ```powershell
 git clone https://github.com/ye-mint/zero-g-offload.git
 cd zero-g-offload
 powershell -ExecutionPolicy Bypass -File ./install.ps1
+```
+
+**macOS / Linux (Bash):**
+```bash
+git clone https://github.com/ye-mint/zero-g-offload.git
+cd zero-g-offload
+chmod +x ./install.sh && ./install.sh
 ```
 
 > **Beginner Tip**: You can also hand [`AGENT.md`](AGENT.md) directly to Antigravity, Claude Code, Codex, or Cursor and say: *"Read `AGENT.md` and install Zero-G Offload for me."*
@@ -78,9 +86,14 @@ python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summa
 
 # 3) Inspect accumulated token usage and dual-currency cost
 python scripts/zero_g_offload.py usage
+
+# 4) Validate policy/quota/provider readiness without spending tokens (--dry-run), or fan out via batch
+python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summarize repo" --dry-run
+python scripts/zero_g_offload.py batch --spec batch.json --max-workers 3 --progress
+python scripts/zero_g_offload.py import-logs --logs-dir .zero-g-logs
 ```
 
-Inside MCP-enabled hosts (such as Antigravity), invoke `open_dashboard` (or click **Zero-G Offload**) to open the visual Control Panel.
+Inside MCP-enabled hosts (such as Antigravity), invoke `open_dashboard` (or click **Zero-G Offload**) to open the visual Control Panel, or call `get_offload_status` / `get_usage_summary` for compact JSON preflight and usage metrics.
 
 ---
 
@@ -162,7 +175,9 @@ zero-g-offload/
 ├── plugin.json                 # Antigravity plugin manifest
 ├── mcp_config.json             # Built-in MCP server registration
 ├── install.ps1                 # Windows one-click installer
+├── install.sh                  # macOS/Linux POSIX installer
 ├── uninstall.ps1               # Windows one-click uninstaller (supports -KeepData)
+├── uninstall.sh                # macOS/Linux POSIX uninstaller (supports --keep-data)
 ├── AGENT.md                    # Agent-readable automated installation runbook
 ├── README.md                   # English documentation
 ├── README.zh_CN.md             # Simplified Chinese documentation
@@ -200,8 +215,10 @@ cd ..
 # Run full unit & integration test suite
 python -m unittest discover -s tests -v
 
-# One-click uninstall (add -KeepData to preserve .env keys and data/ usage history)
+# One-click uninstall (add -KeepData on Windows or --keep-data on POSIX to preserve .env and data/)
 powershell -ExecutionPolicy Bypass -File ./uninstall.ps1
+# Or on macOS / Linux:
+# ./uninstall.sh --keep-data
 ```
 
 ---
@@ -209,5 +226,5 @@ powershell -ExecutionPolicy Bypass -File ./uninstall.ps1
 ## Security, Limitations & License
 
 - **Security**: API keys are stored solely in your local `.env` file (git-ignored) and redacted (`***REDACTED***`) in `data/debug.log`; never exposed in MCP/ACP/CLI responses.
-- **Limitations**: Automatic context-load estimation (`context_load_threshold_pct`) relies on the host agent respecting [`rules/AGENTS.md`](rules/AGENTS.md) when evaluating prompt weight; live exchange rate & catalog sync falls back gracefully to `6.7` CNY/USD and built-in pricing when offline; `install.ps1` targets Windows PowerShell (macOS/Linux hosts can install `mcp` via `pip` and run `scripts/zero_g_offload.py` / `mcp_server/server.py` / `acp_server/server.py` directly).
+- **Limitations**: Automatic context-load estimation (`context_load_threshold_pct`) relies on the host agent respecting [`rules/AGENTS.md`](rules/AGENTS.md) when evaluating prompt weight; live exchange rate & catalog sync falls back gracefully to `6.7` CNY/USD and built-in pricing when offline; local Ollama providers record zero monetary cost while tracking token throughput.
 - **License**: Released under the [MIT License](LICENSE). Built on top of MCP (`modelcontextprotocol`) and ACP JSON-RPC 2.0 standards.

@@ -22,14 +22,22 @@ python -m pip install --upgrade mcp
 
 ## Step 2: Run the One-Click Installer
 
-From the repository root, run:
+From the repository root, run the installer matching your OS:
+
+**Windows (PowerShell):**
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 *(Target default: `$env:USERPROFILE\.gemini\config\plugins\zero-g-offload`)*
 
+**macOS / Linux (Bash):**
+```bash
+chmod +x ./install.sh && ./install.sh
+```
+*(Target default: `$HOME/.gemini/config/plugins/zero-g-offload`)*
+
 If the user provided an API key and wants it written automatically during setup (still never echo it back):
-- Write `DEEPSEEK_API_KEY=<value>` (or the corresponding vendor env var such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) into `<TargetDir>\.env`.
+- Write `DEEPSEEK_API_KEY=<value>` (or the corresponding vendor env var such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) into `<TargetDir>/.env`.
 
 ## Step 3: Register with Your Host Framework
 

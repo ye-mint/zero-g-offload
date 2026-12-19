@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .config import resolve_telemetry_file
-from .pricing import calculate_cost, load_pricing
+from .io_utils import file_lock
+from .pricing import DEFAULT_USD_TO_CNY, calculate_cost, load_pricing
 
 
 def _empty_usage() -> dict[str, int]:
@@ -133,8 +135,9 @@ def append_usage_record(
     entry.setdefault("conversation_id", "default")
     entry.setdefault("conversation_label", entry["conversation_id"])
     entry["usage"] = _normalize_usage(entry.get("usage"))
-    with target.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with file_lock(target):
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return target
 
 
@@ -307,7 +310,15 @@ def summarize_usage(
     enriched_records: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for rec in records:
         model = str(rec.get("model") or "deepseek-flash")
-        cost_info = calculate_cost(rec["usage"], model=model, pricing_cfg=cfg)
+        pid = str(rec.get("provider_id") or "deepseek-harness")
+        pid_lower = pid.strip().lower()
+        rec_local_free = bool(rec.get("is_local_free")) or pid_lower == "ollama" or pid_lower.startswith("ollama-")
+        cost_info = calculate_cost(
+            rec["usage"],
+            model=model,
+            pricing_cfg=cfg,
+            is_local_free=rec_local_free,
+        )
         enriched_records.append((rec, cost_info))
 
         _accumulate(all_time_bucket, rec, cost_info)
@@ -402,7 +413,7 @@ def summarize_usage(
 
     return {
         "display_currency": cfg.get("display_currency", "CNY"),
-        "usd_to_cny": cfg.get("usd_to_cny", 7.25),
+        "usd_to_cny": cfg.get("usd_to_cny", DEFAULT_USD_TO_CNY),
         "today": today_bucket,
         "this_week": week_bucket,
         "this_month": month_bucket,
@@ -428,15 +439,19 @@ def import_from_dsh_logs(
     seen_logs = {str(item.get("log_file", "")) for item in existing if item.get("log_file")}
     imported = 0
 
-    for log_path in sorted(logs_dir.glob("dsh_*.jsonl")):
+    for log_path in sorted(logs_dir.glob("*.jsonl")):
         resolved_log = str(log_path.resolve())
         if resolved_log in seen_logs:
             continue
 
         meta: dict[str, Any] = {}
+        end_meta: dict[str, Any] = {}
         session_id: str | None = None
         steps = 0
         usage = _empty_usage()
+        summary_usage = _empty_usage()
+        has_step_usage = False
+        has_summary_usage = False
         status = "ok"
         has_final = False
 
@@ -454,40 +469,73 @@ def import_from_dsh_logs(
             evt_type = evt.get("type")
             if evt_type == "delegate_meta":
                 meta = evt
-            elif evt_type == "session":
-                session_id = evt.get("sessionId") or session_id
+                continue
+            if evt_type == "delegate_end":
+                end_meta = evt
+                session_id = evt.get("session_id") or session_id
+                continue
+            if evt_type == "session":
+                session_id = evt.get("sessionId") or evt.get("session_id") or session_id
             elif evt_type == "status" and evt.get("phase") == "step_end":
                 steps += 1
-                step_usage = _normalize_usage(evt.get("usage"))
-                for k in usage:
-                    usage[k] += step_usage[k]
+                raw_u = evt.get("usage")
+                if isinstance(raw_u, dict):
+                    has_step_usage = True
+                    step_usage = _normalize_usage(raw_u)
+                    for k in usage:
+                        usage[k] += step_usage[k]
+                continue
             elif evt_type == "final":
                 has_final = True
-                session_id = evt.get("sessionId") or session_id
+                session_id = evt.get("sessionId") or evt.get("session_id") or session_id
                 reason = evt.get("reason")
                 if isinstance(reason, dict) and reason.get("kind") == "error":
                     status = "error"
 
-        if not meta and not has_final:
+            sid = evt.get("sessionId") or evt.get("session_id")
+            if isinstance(sid, str) and sid:
+                session_id = sid
+            raw_obj_usage = evt.get("usage")
+            if isinstance(raw_obj_usage, dict):
+                has_summary_usage = True
+                summary_usage = _normalize_usage(raw_obj_usage)
+
+        if not meta and not has_final and not end_meta:
             continue
-        if meta.get("exit_code") not in (None, 0):
+        if not has_step_usage and has_summary_usage:
+            usage = summary_usage
+            steps = max(steps, 1)
+        timeout_reason = end_meta.get("timeout_reason") or meta.get("timeout_reason")
+        exit_code = end_meta.get("exit_code") if "exit_code" in end_meta else meta.get("exit_code")
+        duration_sec = float(end_meta.get("duration_sec") or meta.get("duration_sec") or 0.0)
+        if timeout_reason == "cancelled":
+            status = "cancelled"
+        elif timeout_reason in ("idle", "total"):
+            status = "timeout"
+        elif exit_code not in (None, 0):
             status = "error"
 
         ts = datetime.fromtimestamp(log_path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
-        parts = log_path.stem.split("_")
-        if len(parts) >= 3 and len(parts[1]) == 8 and len(parts[2]) == 6:
+        stamp_match = re.search(r"(\d{8})_(\d{6})", log_path.stem)
+        if stamp_match:
             try:
-                parsed_dt = datetime.strptime(f"{parts[1]}{parts[2]}", "%Y%m%d%H%M%S").astimezone()
+                parsed_dt = datetime.strptime(f"{stamp_match.group(1)}{stamp_match.group(2)}", "%Y%m%d%H%M%S").astimezone()
                 ts = parsed_dt.isoformat(timespec="seconds")
             except ValueError:
                 pass
 
         workdir_str = str(meta.get("workdir") or "")
         cid, clabel = (
-            detect_conversation_meta(Path(workdir_str))
-            if workdir_str
+            detect_conversation_meta(Path(workdir_str or "."), extra_search_dirs=[logs_dir])
+            if (workdir_str or logs_dir)
             else ("default", "默认对话")
         )
+
+        adapter_meta = str(meta.get("adapter") or "").strip()
+        default_pid = adapter_meta if adapter_meta and adapter_meta != "dsh" else "deepseek-harness"
+        pid = str(meta.get("provider_id") or default_pid)
+        model_name = str(meta.get("model") or "deepseek-flash")
+        is_local_free = bool(meta.get("is_local_free")) or pid.strip().lower() == "ollama" or pid.strip().lower().startswith("ollama-")
 
         append_usage_record(
             {
@@ -495,8 +543,9 @@ def import_from_dsh_logs(
                 "date": ts[:10],
                 "conversation_id": cid,
                 "conversation_label": clabel,
-                "provider_id": "deepseek-harness",
-                "model": "deepseek-flash",
+                "provider_id": pid,
+                "model": model_name,
+                "is_local_free": is_local_free,
                 "session_id": session_id,
                 "workdir": workdir_str,
                 "task_name": meta.get("task_name") or "imported-log",
@@ -504,7 +553,7 @@ def import_from_dsh_logs(
                 "mode": meta.get("mode") or "workspace-write",
                 "status": status,
                 "steps": steps,
-                "duration_sec": float(meta.get("duration_sec") or 0.0),
+                "duration_sec": duration_sec,
                 "usage": usage,
                 "log_file": resolved_log,
             },

@@ -88,6 +88,13 @@ interface ProviderItem {
   args_template: string[];
   source?: 'preset' | 'custom';
   vendor?: string;
+  api_key_configured?: boolean;
+  health?: {
+    ready?: boolean;
+    error?: string;
+    binary?: string | null;
+    base_url?: string;
+  };
 }
 
 interface VendorPreset {
@@ -149,7 +156,7 @@ interface DashboardState {
   };
 }
 
-const app = new App({ name: 'Zero-G Offload', version: '3.2.0' }, {});
+const app = new App({ name: 'Zero-G Offload', version: '3.3.0' }, {});
 
 let currentState: DashboardState | null = null;
 let currentLang: LanguageCode = 'zh-CN';
@@ -454,9 +461,11 @@ function renderHeaderAndMetrics(state: DashboardState): void {
   el<HTMLDivElement>('todaySubVal').textContent = t(currentLang, 'subCallsSteps', { calls: today.calls, steps: today.steps });
 
   const effTokens = Number(today.effective_tokens ?? (today.input_tokens + today.output_tokens));
-  const pct = limitMode === 'cost'
-    ? (policy.daily_cost_limit_cny > 0 ? Math.min(100, Math.round((today.cost_cny / policy.daily_cost_limit_cny) * 100)) : 0)
-    : (policy.daily_token_limit > 0 ? Math.min(100, Math.round((effTokens / policy.daily_token_limit) * 100)) : 0);
+  const primaryRatio = limitMode === 'cost'
+    ? (policy.daily_cost_limit_cny > 0 ? today.cost_cny / policy.daily_cost_limit_cny : 0)
+    : (policy.daily_token_limit > 0 ? effTokens / policy.daily_token_limit : 0);
+  const callRatio = policy.daily_call_limit > 0 ? today.calls / policy.daily_call_limit : 0;
+  const pct = Math.min(100, Math.round(Math.max(primaryRatio, callRatio) * 100));
   const bar = el<HTMLDivElement>('tokenProgress');
   bar.style.width = `${pct}%`;
   bar.className = pct >= 95 ? 'progress-fill danger' : pct >= 75 ? 'progress-fill warn' : 'progress-fill';
@@ -484,6 +493,9 @@ function renderHeaderAndMetrics(state: DashboardState): void {
     if (policy.daily_token_limit > 0) {
       const remTok = Math.max(0, policy.daily_token_limit - effTokens);
       quotaMain.textContent = `${fmtCompact(remTok)} tokens`;
+    } else if (policy.daily_call_limit > 0) {
+      const remCalls = Math.max(0, policy.daily_call_limit - today.calls);
+      quotaMain.textContent = t(currentLang, 'quotaCallsLeft', { n: remCalls });
     } else {
       quotaMain.textContent = t(currentLang, 'quotaUnlimited');
     }
@@ -500,7 +512,13 @@ function renderHeaderAndMetrics(state: DashboardState): void {
   el<HTMLDivElement>('quotaSubVal').textContent = t(currentLang, 'intensityLabel', { intensity: intLabel });
 
   // Card 4: Cumulative Subagent Tokens + Estimated % Primary Agent Tokens Saved
-  el<HTMLDivElement>('totalTokMainVal').textContent = `${fmtCompact(all_time.total_tokens)} tokens`;
+  const totalTokEl = el<HTMLDivElement>('totalTokMainVal');
+  totalTokEl.textContent = `${fmtCompact(all_time.total_tokens)} tokens`;
+  const allEff = Number(all_time.effective_tokens ?? (all_time.input_tokens + all_time.output_tokens));
+  totalTokEl.title = t(currentLang, 'totalTokTooltip', {
+    eff: fmtCompact(allEff),
+    cache: fmtCompact(all_time.cache_read_tokens),
+  });
   const savedPct = all_time.output_tokens > 0
     ? Math.min(99, Math.round((all_time.estimated_saved_main_output_tokens / all_time.output_tokens) * 100))
     : 0;
@@ -694,12 +712,19 @@ function renderConversationAndDetails(state: DashboardState): void {
   } else {
     for (const item of recent) {
       const tr = document.createElement('tr');
+      const statusLabel = item.status === 'ok'
+        ? t(currentLang, 'statusOk')
+        : item.status === 'timeout'
+          ? t(currentLang, 'statusTimeout')
+          : item.status === 'cancelled'
+            ? t(currentLang, 'statusCancelled')
+            : t(currentLang, 'statusError');
       const cells = [
         fmtDateTimeYYMMDD(item.timestamp),
         item.conversation_label || '-',
         item.task_name || '-',
         item.model || item.provider_id,
-        item.status === 'ok' ? t(currentLang, 'statusOk') : item.status,
+        statusLabel,
         fmtCompact(item.usage?.total_tokens || 0),
         fmtMoney(item.cost?.total_cost_cny || 0, item.cost?.total_cost_usd || 0, cur),
         `${Number(item.duration_sec || 0).toFixed(1)}s`,
@@ -708,7 +733,11 @@ function renderConversationAndDetails(state: DashboardState): void {
         const td = document.createElement('td');
         if (idx === 0 || idx >= 5) td.className = 'mono';
         if (idx === 4) {
-          td.style.color = item.status === 'ok' ? 'var(--success)' : 'var(--danger)';
+          td.style.color = item.status === 'ok'
+            ? 'var(--success)'
+            : (item.status === 'timeout' || item.status === 'cancelled')
+              ? 'var(--warning)'
+              : 'var(--danger)';
           td.style.fontWeight = '600';
         }
         td.textContent = txt;
@@ -726,6 +755,9 @@ function renderModelManagement(state: DashboardState): void {
   for (const prov of state.providers) {
     const card = document.createElement('div');
     card.className = `model-card ${prov.active ? 'active' : ''}`;
+    const targetInfo = prov.health?.base_url || prov.base_url || prov.health?.binary || prov.command || 'local';
+    const readyTxt = prov.health?.ready === false ? 'not-ready' : 'ready';
+    card.title = `[${prov.adapter}] ${targetInfo} · ${readyTxt}`;
 
     const head = document.createElement('div');
     head.className = 'model-card-head';
@@ -791,10 +823,20 @@ function renderPolicyForm(state: DashboardState): void {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `preset-card ${policy.intensity === key ? 'active' : ''}`;
-    btn.innerHTML = `
-      <div class="card-top"><span>${meta.label}</span><span>${policy.intensity === key ? t(currentLang, 'presetCurrent') : ''}</span></div>
-      <div class="metric-sub">${meta.description}</div>
-    `;
+
+    const topEl = document.createElement('div');
+    topEl.className = 'card-top';
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = meta.label;
+    const statusSpan = document.createElement('span');
+    statusSpan.textContent = policy.intensity === key ? t(currentLang, 'presetCurrent') : '';
+    topEl.append(labelSpan, statusSpan);
+
+    const descEl = document.createElement('div');
+    descEl.className = 'metric-sub';
+    descEl.textContent = meta.description;
+
+    btn.append(topEl, descEl);
     btn.addEventListener('click', () => void applyPreset(key));
     presetGrid.appendChild(btn);
   }
@@ -868,8 +910,8 @@ function openPolicyModal(): void {
   el<HTMLInputElement>('maxTurnsInput').value = String(policy.max_turns_per_task);
   el<HTMLInputElement>('contextLoadInput').value = String(policy.context_load_threshold_pct ?? 60);
   el<HTMLInputElement>('dailyCallLimitInput').value = String(policy.daily_call_limit);
-  el<HTMLInputElement>('maxDurationInput').value = String(policy.max_call_duration_sec ?? 300);
-  el<HTMLInputElement>('idleTimeoutInput').value = String(policy.idle_timeout_sec ?? 60);
+  el<HTMLInputElement>('maxDurationInput').value = String(policy.max_call_duration_sec ?? 600);
+  el<HTMLInputElement>('idleTimeoutInput').value = String(policy.idle_timeout_sec ?? 180);
 
   draftDailyTokenLimit = Number(policy.daily_token_limit) || 0;
   draftDailyCostLimit = Number(policy.daily_cost_limit_cny) || 0;
@@ -898,7 +940,7 @@ function syncPollingTimer(state: DashboardState): void {
   if (ui && ui.auto_refresh_enabled) {
     const ms = Math.max(5, Math.min(300, Number(ui.refresh_interval_sec) || 15)) * 1000;
     pollTimerId = window.setInterval(() => {
-      if (!apiModalOpen && !helpModalOpen && !settingsModalOpen && !policyModalOpen) {
+      if (!document.hidden && !apiModalOpen && !helpModalOpen && !settingsModalOpen && !policyModalOpen) {
         void refreshState();
       }
     }, ms);
@@ -1499,6 +1541,19 @@ function setupListeners(): void {
       if (helpModalOpen) closeHelpModal();
       if (settingsModalOpen) closeSettingsModal();
       if (policyModalOpen) closePolicyModal();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (
+      !document.hidden
+      && currentState?.settings?.ui?.auto_refresh_enabled
+      && !apiModalOpen
+      && !helpModalOpen
+      && !settingsModalOpen
+      && !policyModalOpen
+    ) {
+      void refreshState();
     }
   });
 

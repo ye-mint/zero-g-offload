@@ -35,6 +35,7 @@ class DshAdapter(SubagentAdapter):
             idle_timeout=request.idle_timeout,
             max_chars=request.max_chars,
             env_file_path=request.env_file_path,
+            api_key_env=str(provider_cfg.get("api_key_env") or "DEEPSEEK_API_KEY"),
             task_name=request.task_name,
             role=request.role,
             on_session_id=request.on_session_id,

@@ -15,21 +15,21 @@
   - **禁止委派子代理（必须由主代理直接完成）**：
     1. 纯问答、方案讨论、代码评审、单文件极小改动（≤ 20 行或 1–2 处局部修改，且上下文负载低于 `context_load_threshold_pct`）；
     2. 涉及敏感凭据（`.env` / `.credentials.yaml` / API Key）、不可逆系统操作或跨工作区规则维护；
-    3. `policy` 中 `enabled: false`、`allow_auto_delegate: false`，或今日消耗已达 `daily_limit_mode` 对应上限（`daily_cost_limit_cny` / `daily_token_limit`）或 `daily_call_limit`；
+    3. `policy` 中 `enabled: false`，或今日消耗已达 `daily_limit_mode` 对应上限（`daily_cost_limit_cny` / `daily_token_limit`）或 `daily_call_limit`；当处于 `delegation_mode: "threshold"`（即 `allow_auto_delegate: false`）时，仅在任务达到阈值条件后委派；
     4. 用户明确要求“不要用子代理”或“由你亲自处理”。
 
 ## 2. 委派规范与验收铁律
 
-1. **分片粒度与并发派发**：禁止把数十个文件的大工程塞进单次长子代理调用。大型迁移/重构应按模块分片（**建议每单聚焦 3–5 个核心文件 / ≤ 15 步**）；互不冲突的只读调研或独立模块可并发启动多个子代理。
+1. **分片粒度与并发派发**：禁止把数十个文件的大工程塞进单次长子代理调用。大型迁移/重构应按模块分片（**建议每单聚焦 3–5 个核心文件 / ≤ 15 步**）；互不冲突的只读调研或独立模块可通过 `batch --spec <batch.json> --max-workers N` 并发启动多个子代理（默认拦截同目录并发写入碰撞），派发前可加 `--dry-run` 预检。
 2. 首次派发优先编写精简任务构想书（`--task-file`）并绑定 `--task-name`，后续返工或扩展一律使用 `resume --task-name` 续接。对超长输出务必使用 `--save-message-to <path.md>` 与 `--output-file <res.json>`（UTF-8 原生直写，避免 PowerShell `>` 生成 UTF-16 或正文被截断）；需要监控进度时可加 `--progress`。
-3. 默认使用 `providers.json` 中当前激活的供应商（默认 `deepseek-harness`），也可按任务需要通过 `--provider` 指定其他模型 API 或外部 Agent CLI。
+3. 默认使用 `providers.json` 中当前激活的供应商（默认 `deepseek-harness`），也可按任务需要通过 `--provider` 指定其他模型 API 或外部 Agent CLI（Ollama 本地推理自动按零费用计价）。
 4. 默认保持 `workspace-write`（调研用 `researcher` 的 `read-only`——plugin 已强制隔离只读目录，不会在只读源仓写入 `.zero-g-state.json`）；若在 `Z:\` 等挂载盘遇到 `SetNamedSecurityInfoW` Windows ACL 阻断导致无法运行自测命令，再显式传入 `--mode danger-full-access`（仅当 `allowed_modes` 允许时）。
 5. 子代理返回后，**主代理必须亲自运行核心测试或关键命令进行最终验收**，不得仅凭子代理汇报结案。
 6. **分级熔断与接管铁律**：一旦 CLI / ACP 返回 `primary_agent_tip` 或触发报错，**严禁对原超限任务死循环重试或空转等待**，应按 `recovery_scope` 区分处理：
    - **`recovery_scope: "session"`**（如 `POLICY_DISABLED`、`POLICY_DAILY_LIMIT_EXCEEDED`、`SUBAGENT_UNREACHABLE`、`MISSING_CREDENTIAL`）：**本会话全局停用子代理**，立即由主代理接管全部剩余工作并向用户说明触发的 `limit_type` 与 `error_message`；
    - **`recovery_scope: "task"`**（如 `SUBAGENT_IDLE_TIMEOUT`、`SUBAGENT_TIMEOUT`、`POLICY_MAX_TURNS_EXCEEDED`）：**单任务局部超时/超轮**——先查看实时 `.jsonl` 日志与已落盘文件；若已保存 `session_id`，可拆小粒度后用 `resume` 续接或仅由主代理接管该超时子任务，**不阻断后续其他独立模块继续分片委派子代理**。
 7. 严禁在任务单、参数、日志摘要或回复中输出任何 API Key 明文。
-8. 当用户要求“打开监控面板 / 管理 API / 调整策略强度 / 查看花费与 Token 消耗”时，优先调用 MCP 工具 `open_dashboard` 打开面板。
+8. 当用户要求“打开监控面板 / 管理 API / 调整策略强度 / 查看花费与 Token 消耗”时，优先调用 MCP 工具 `open_dashboard` 打开面板；若只需轻量查询状态或配额摘要，可直接调用 `get_offload_status` 或 `get_usage_summary`。
 
 ## 3. 用户即时覆盖权
 

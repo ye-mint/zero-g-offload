@@ -11,6 +11,7 @@ from typing import Any
 
 from .adapters import get_adapter, list_adapter_types
 from .config import DEFAULT_CONFIG_DIR, FRAMEWORK_ROOT, resolve_env_file
+from .io_utils import atomic_write_text, file_lock
 
 ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -157,6 +158,18 @@ VENDOR_PRESETS: list[dict[str, str]] = [
 _VENDOR_MAP: dict[str, dict[str, str]] = {item["vendor"]: item for item in VENDOR_PRESETS}
 
 
+def is_local_free_provider(provider_cfg: dict[str, Any], provider_id: str = "") -> bool:
+    """Return True for zero-cost local inference providers (e.g. Ollama), excluding paid local proxies."""
+    if bool(provider_cfg.get("local_free")):
+        return True
+    vendor = str(provider_cfg.get("vendor") or "").strip().lower()
+    pid = provider_id.strip().lower()
+    base_url = str(provider_cfg.get("base_url") or "").strip().lower()
+    if vendor == "ollama" or pid == "ollama" or pid.startswith("ollama-"):
+        return True
+    return ":11434" in base_url
+
+
 def list_vendor_presets() -> list[dict[str, str]]:
     """Return hardcoded third-party vendor presets with verified env var bindings."""
     return [dict(item) for item in VENDOR_PRESETS]
@@ -220,10 +233,9 @@ def save_providers(
 ) -> dict[str, Any]:
     """Persist providers configuration to disk."""
     target = resolve_providers_file(config_dir=config_dir, providers_file=providers_file)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
+    atomic_write_text(
+        target,
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
     return payload
 
@@ -367,28 +379,27 @@ def set_env_secret(
         raise ValueError(f"非法环境变量名: {clean_key}")
     clean_val = value.strip().replace("\r", "").replace("\n", "")
     target = resolve_env_file(env_file)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(target):
+        lines: list[str] = []
+        if target.is_file():
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
 
-    lines: list[str] = []
-    if target.is_file():
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        updated = False
+        new_lines: list[str] = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k = stripped.split("=", 1)[0].strip()
+                if k == clean_key:
+                    new_lines.append(f"{clean_key}={clean_val}")
+                    updated = True
+                    continue
+            new_lines.append(line)
 
-    updated = False
-    new_lines: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            k = stripped.split("=", 1)[0].strip()
-            if k == clean_key:
-                new_lines.append(f"{clean_key}={clean_val}")
-                updated = True
-                continue
-        new_lines.append(line)
+        if not updated:
+            new_lines.append(f"{clean_key}={clean_val}")
 
-    if not updated:
-        new_lines.append(f"{clean_key}={clean_val}")
-
-    target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        atomic_write_text(target, "\n".join(new_lines) + "\n")
     return target
 
 

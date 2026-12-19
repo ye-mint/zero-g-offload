@@ -9,12 +9,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .config import (
     DEFAULT_CONFIG_DIR,
     load_settings,
     resolve_settings_file,
     save_settings,
 )
+from .io_utils import atomic_write_text
 
 DEFAULT_USD_TO_CNY = 6.7
 
@@ -31,6 +33,7 @@ LITELLM_PRICING_URL = (
 ONLINE_MODEL_KEY_MAP: dict[str, tuple[str, ...]] = {
     "deepseek-chat": ("deepseek/deepseek-chat", "deepseek-chat"),
     "deepseek-reasoner": ("deepseek/deepseek-reasoner", "deepseek-reasoner"),
+    "deepseek-v3": ("deepseek/deepseek-chat", "openrouter/deepseek/deepseek-chat"),
     "gpt-4o-mini": ("gpt-4o-mini", "openai/gpt-4o-mini"),
     "gpt-4o": ("gpt-4o", "openai/gpt-4o"),
     "o4-mini": ("o4-mini", "openai/o4-mini"),
@@ -41,6 +44,9 @@ ONLINE_MODEL_KEY_MAP: dict[str, tuple[str, ...]] = {
     "qwen-max": ("dashscope/qwen-max", "qwen-max"),
     "grok-3-mini": ("xai/grok-3-mini", "grok-3-mini"),
     "llama-3.3-70b-versatile": ("groq/llama-3.3-70b-versatile", "llama-3.3-70b-versatile"),
+    "kimi-k2": ("moonshot/kimi-k2-0711-preview", "kimi-k2-0711-preview"),
+    "glm-4-plus": ("zhipuai/glm-4-plus", "glm-4-plus"),
+    "doubao-1-5-pro": ("volcengine/doubao-1-5-pro-32k", "doubao-1-5-pro-32k"),
 }
 
 DEFAULT_MODELS: dict[str, dict[str, Any]] = {
@@ -65,12 +71,26 @@ DEFAULT_MODELS: dict[str, dict[str, Any]] = {
         "cache_write_per_1m": 0.0,
         "output_per_1m": 0.42,
     },
+    "deepseek-v3": {
+        "currency": "USD",
+        "input_per_1m": 0.28,
+        "cache_read_per_1m": 0.028,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 0.42,
+    },
     "gpt-4o-mini": {
         "currency": "USD",
         "input_per_1m": 0.15,
         "cache_read_per_1m": 0.075,
         "cache_write_per_1m": 0.0,
         "output_per_1m": 0.60,
+    },
+    "gpt-4o": {
+        "currency": "USD",
+        "input_per_1m": 2.50,
+        "cache_read_per_1m": 1.25,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 10.00,
     },
     "o4-mini": {
         "currency": "USD",
@@ -85,6 +105,69 @@ DEFAULT_MODELS: dict[str, dict[str, Any]] = {
         "cache_read_per_1m": 0.30,
         "cache_write_per_1m": 3.75,
         "output_per_1m": 15.00,
+    },
+    "gemini-2.5-flash": {
+        "currency": "USD",
+        "input_per_1m": 0.30,
+        "cache_read_per_1m": 0.03,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 2.50,
+    },
+    "gemini-2.5-pro": {
+        "currency": "USD",
+        "input_per_1m": 1.25,
+        "cache_read_per_1m": 0.125,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 10.00,
+    },
+    "qwen-plus": {
+        "currency": "USD",
+        "input_per_1m": 0.40,
+        "cache_read_per_1m": 0.0,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 1.20,
+    },
+    "qwen-max": {
+        "currency": "USD",
+        "input_per_1m": 1.60,
+        "cache_read_per_1m": 0.0,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 6.40,
+    },
+    "grok-3-mini": {
+        "currency": "USD",
+        "input_per_1m": 0.30,
+        "cache_read_per_1m": 0.075,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 0.50,
+    },
+    "llama-3.3-70b-versatile": {
+        "currency": "USD",
+        "input_per_1m": 0.59,
+        "cache_read_per_1m": 0.0,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 0.79,
+    },
+    "kimi-k2": {
+        "currency": "USD",
+        "input_per_1m": 0.60,
+        "cache_read_per_1m": 0.15,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 2.50,
+    },
+    "glm-4-plus": {
+        "currency": "USD",
+        "input_per_1m": 0.70,
+        "cache_read_per_1m": 0.0,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 0.70,
+    },
+    "doubao-1-5-pro": {
+        "currency": "USD",
+        "input_per_1m": 0.11,
+        "cache_read_per_1m": 0.0,
+        "cache_write_per_1m": 0.0,
+        "output_per_1m": 0.28,
     },
     "_default": {
         "currency": "USD",
@@ -202,10 +285,9 @@ def save_pricing(
     """Validate and persist pricing configuration."""
     normalized = validate_pricing_config(raw_pricing)
     target = resolve_pricing_file(config_dir=config_dir, pricing_file=pricing_file)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
+    atomic_write_text(
+        target,
         json.dumps(normalized, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
     return normalized
 
@@ -233,7 +315,7 @@ def fetch_usd_to_cny_rate(timeout: float = 5.0) -> tuple[float | None, str]:
     """Fetch live USD->CNY exchange rate from public APIs; return (None, 'default') on failure."""
     for url in FX_API_URLS:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "zero-g-offload/3.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": f"zero-g-offload/{__version__}"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             rates = data.get("rates") if isinstance(data, dict) else None
@@ -250,7 +332,7 @@ def fetch_online_model_prices(timeout: float = 8.0) -> dict[str, dict[str, Any]]
     """Fetch online USD/1M token pricing catalog and map key models."""
     req = urllib.request.Request(
         LITELLM_PRICING_URL,
-        headers={"User-Agent": "zero-g-offload/3.1"},
+        headers={"User-Agent": f"zero-g-offload/{__version__}"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         catalog = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -360,17 +442,40 @@ def ensure_fresh_exchange_rate(
     return cfg
 
 
+_BOUNDARY_CHARS = ("-", ":", "/", ".", "_", "@")
+
+
 def match_model_price(model: str, models: dict[str, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
-    """Match model pricing by exact key, longest prefix, or _default fallback."""
+    """Match model pricing by exact key, trailing namespace segment, boundary prefix, or _default."""
     clean = (model or "").strip()
     if clean in models:
         return clean, models[clean]
+
     lower = clean.lower()
-    prefix_matches = [
-        (k, v)
-        for k, v in models.items()
-        if k != "_default" and (lower.startswith(k.lower()) or k.lower().startswith(lower))
-    ]
+    lower_map = {k.lower(): (k, v) for k, v in models.items() if k != "_default"}
+    if lower in lower_map:
+        return lower_map[lower]
+
+    candidates = [lower]
+    if "/" in clean:
+        tail = clean.rsplit("/", 1)[-1].strip().lower()
+        if tail:
+            if tail in lower_map:
+                return lower_map[tail]
+            candidates.append(tail)
+
+    prefix_matches: list[tuple[str, dict[str, Any]]] = []
+    for k, v in models.items():
+        if k == "_default":
+            continue
+        k_lower = k.lower()
+        for cand in candidates:
+            if cand.startswith(k_lower) and (
+                len(cand) == len(k_lower) or cand[len(k_lower)] in _BOUNDARY_CHARS
+            ):
+                prefix_matches.append((k, v))
+                break
+
     if prefix_matches:
         prefix_matches.sort(key=lambda item: len(item[0]), reverse=True)
         return prefix_matches[0]
@@ -381,8 +486,23 @@ def calculate_cost(
     usage: dict[str, Any],
     model: str = "deepseek-flash",
     pricing_cfg: dict[str, Any] | None = None,
+    *,
+    is_local_free: bool = False,
 ) -> dict[str, Any]:
     """Compute per-call token cost breakdown in original currency, CNY, and USD."""
+    if is_local_free:
+        return {
+            "pricing_model": "local_free",
+            "currency": "USD",
+            "input_cost": 0.0,
+            "cache_read_cost": 0.0,
+            "cache_write_cost": 0.0,
+            "output_cost": 0.0,
+            "total_cost": 0.0,
+            "total_cost_cny": 0.0,
+            "total_cost_usd": 0.0,
+        }
+
     cfg = pricing_cfg or load_pricing()
     models = cfg.get("models", DEFAULT_MODELS)
     matched_key, price = match_model_price(model, models)
