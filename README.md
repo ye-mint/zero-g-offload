@@ -5,7 +5,7 @@
 **Lift heavy coding weight off your primary agent.**  
 Zero-G Offload is a rule-governed subagent delegation engine, context-load governor, dual-currency cost accountant, and interactive MCP App dashboard for **Antigravity**, **Claude Code**, **OpenAI Codex**, **Zed / JetBrains (ACP)**, **DeepSeek Harness**, **WorkBuddy**, and CLI workflows.
 
-[![Release](https://img.shields.io/badge/Release-v3.4.0-6366f1)](https://github.com/ye-mint/zero-g-offload/releases)
+[![Release](https://img.shields.io/badge/Release-v3.4.1-6366f1)](https://github.com/ye-mint/zero-g-offload/releases)
 [![Protocols](https://img.shields.io/badge/Protocols-MCP%20%7C%20ACP%20%7C%20CLI-3b82f6)](#multi-framework-compatibility)
 [![UI Languages](https://img.shields.io/badge/i18n-zh--CN%20%7C%20zh--TW%20%7C%20en--US-10b981)](#interactive-dashboard)
 [![Changelog](https://img.shields.io/badge/Docs-Changelog-0ea5e9)](CHANGELOG.md)
@@ -52,7 +52,7 @@ Run these steps from the repository root (all paths use unified `/` separators):
 ### 1. Install (Release Plugin Bundle, Script, or AI-Assisted)
 
 **Option A — Prebuilt Release Zip (No Git / Node.js required):**
-Download `zero-g-offload-v3.4.0-plugin.zip` from [**GitHub Releases**](https://github.com/ye-mint/zero-g-offload/releases/latest), extract `zero-g-offload/` into `%USERPROFILE%\.gemini\config\plugins\` (Windows) or `~/.gemini/config/plugins/` (macOS / Linux), and run `install.ps1` / `install.sh` once to verify Python `mcp` & initialize `.env`.
+Download `zero-g-offload-v3.4.1-plugin.zip` from [**GitHub Releases**](https://github.com/ye-mint/zero-g-offload/releases/latest), extract `zero-g-offload/` into `%USERPROFILE%\.gemini\config\plugins\` (Windows) or `~/.gemini/config/plugins/` (macOS / Linux), and run `install.ps1` / `install.sh` once to verify Python `mcp` & initialize `.env`.
 
 **Option B — Windows (PowerShell via Git):**
 ```powershell

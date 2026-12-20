@@ -258,6 +258,14 @@ def resolve_debug_log_file(log_file: Path | str | None = None) -> Path:
     return FRAMEWORK_ROOT / "data" / "debug.log"
 
 
+def resolve_readonly_logs_dir() -> Path:
+    """Resolve the isolated log directory used for read-only tasks."""
+    override = os.environ.get("DSH_READONLY_LOGS_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return FRAMEWORK_ROOT / "data" / "readonly_logs"
+
+
 def get_env_key_source(key_env: str, env_file: Path | str | None = None) -> str:
     """Return 'not_required', 'env', '.env', or 'missing' for a given API key variable name."""
     clean_key = (key_env or "").strip()

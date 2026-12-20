@@ -1,6 +1,6 @@
 {
   "name": "zero-g-offload-ui",
-  "version": "3.4.0",
+  "version": "3.4.1",
   "private": true,
   "type": "module",
   "dependencies": {

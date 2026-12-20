@@ -245,11 +245,18 @@ class AcpDispatcher:
         policy = load_policy()
         roles = load_roles()
         defaults = load_defaults()
-        role_name = str(params.get("role") or sess.get("role") or defaults.get("default_role", "coder"))
+        explicit_role = str(params.get("role") or "").strip()
+        explicit_mode = str(params.get("mode") or "").strip()
+        role_name = explicit_role or str(sess.get("role") or defaults.get("default_role", "coder"))
         if role_name not in roles:
             raise ValueError(f"Unknown role: {role_name}")
         role_cfg = roles[role_name]
-        mode = str(params.get("mode") or sess.get("mode") or role_cfg.get("mode") or defaults.get("default_mode", "workspace-write"))
+        if explicit_mode:
+            mode = explicit_mode
+        elif explicit_role and explicit_role != str(sess.get("role") or ""):
+            mode = str(role_cfg.get("mode") or defaults.get("default_mode", "workspace-write"))
+        else:
+            mode = str(sess.get("mode") or role_cfg.get("mode") or defaults.get("default_mode", "workspace-write"))
         task_text = _extract_prompt_text(params)
 
         pricing_cfg = load_pricing()
@@ -309,11 +316,18 @@ class AcpDispatcher:
         policy = load_policy()
         roles = load_roles()
         defaults = load_defaults()
-        role_name = str(params.get("role") or defaults.get("default_role", "coder"))
+        explicit_role = str(params.get("role") or "").strip()
+        explicit_mode = str(params.get("mode") or "").strip()
+        role_name = explicit_role or str(sess.get("role") or defaults.get("default_role", "coder"))
         if role_name not in roles:
             raise ValueError(f"Unknown role: {role_name}")
         role_cfg = roles[role_name]
-        mode = str(params.get("mode") or role_cfg.get("mode") or defaults.get("default_mode", "workspace-write"))
+        if explicit_mode:
+            mode = explicit_mode
+        elif explicit_role and explicit_role != str(sess.get("role") or ""):
+            mode = str(role_cfg.get("mode") or defaults.get("default_mode", "workspace-write"))
+        else:
+            mode = str(sess.get("mode") or role_cfg.get("mode") or defaults.get("default_mode", "workspace-write"))
         raw_prompt = bool(params.get("raw_prompt", False))
         prev_turns = int(sess.get("turns") or 0)
         is_resume = bool(sess.get("subagent_session_id"))
@@ -474,6 +488,10 @@ class AcpDispatcher:
 
 def run_stdio_loop() -> None:
     """Serve newline-delimited JSON-RPC 2.0 ACP messages over stdin/stdout."""
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     dispatcher = AcpDispatcher()
     for raw_line in sys.stdin:
         line = raw_line.strip()

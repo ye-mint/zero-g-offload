@@ -27,6 +27,7 @@ from .config import (
     load_policy,
     load_roles,
     resolve_dsh_binary,
+    resolve_readonly_logs_dir,
     save_policy,
 )
 from .debug_log import debug_log
@@ -157,7 +158,8 @@ def _emit_result(payload: dict[str, Any], output_file: str | None = None) -> Non
 
 def _readonly_state_path(workdir: Path, defaults: dict[str, Any]) -> Path:
     digest = hashlib.sha256(str(workdir.resolve()).encode("utf-8")).hexdigest()[:16]
-    return FRAMEWORK_ROOT / "data" / "readonly_states" / f"{digest}_{defaults.get('state_file_name', '.zero-g-state.json').lstrip('.')}"
+    ro_base = resolve_readonly_logs_dir().parent / "readonly_states"
+    return ro_base / f"{digest}_{defaults.get('state_file_name', '.zero-g-state.json').lstrip('.')}"
 
 
 def _resolve_state_and_log_paths(
@@ -175,7 +177,7 @@ def _resolve_state_and_log_paths(
     if explicit_log_dir:
         log_dir = Path(explicit_log_dir).expanduser().resolve()
     elif mode == "read-only":
-        log_dir = FRAMEWORK_ROOT / "data" / "readonly_logs"
+        log_dir = resolve_readonly_logs_dir()
     else:
         log_dir = workdir / log_name
 
@@ -1023,8 +1025,7 @@ def cmd_gc(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
     state_name = str(defaults.get("state_file_name", ".zero-g-state.json"))
 
     log_dirs: list[Path] = []
-    ro_override = os.environ.get("DSH_READONLY_LOGS_DIR", "").strip()
-    ro_logs_dir = Path(ro_override).expanduser().resolve() if ro_override else (FRAMEWORK_ROOT / "data" / "readonly_logs")
+    ro_logs_dir = resolve_readonly_logs_dir()
     for cand in (workdir / log_name, ro_logs_dir):
         if cand.is_dir():
             log_dirs.append(cand)

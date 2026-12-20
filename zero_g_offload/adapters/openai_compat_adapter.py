@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
-from ..config import FRAMEWORK_ROOT
+from ..config import resolve_readonly_logs_dir
 from ..io_utils import atomic_write_text, ensure_log_dir, file_lock
 from ..prompts import build_chat_messages
 from ..runner import truncate_text
@@ -44,7 +44,7 @@ def _session_file_path(log_dir: Path, session_id: str) -> Path:
 def _load_session_messages(log_dir: Path, session_id: str) -> list[dict[str, str]]:
     candidates = [
         _session_file_path(log_dir, session_id),
-        _session_file_path(FRAMEWORK_ROOT / "data" / "readonly_logs", session_id),
+        _session_file_path(resolve_readonly_logs_dir(), session_id),
     ]
     for path in candidates:
         if not path.is_file():
@@ -374,13 +374,14 @@ class OpenAICompatAdapter(SubagentAdapter):
                     if steps_count >= max_steps:
                         final_text = str(msg.get("content") or f"[达到工具调用步数上限 {max_steps}，已停止继续调用]")
                         break
-                    working_messages.append(
-                        {
-                            "role": "assistant",
-                            "content": msg.get("content") or "",
-                            "tool_calls": tool_calls,
-                        }
-                    )
+                    assistant_tool_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": msg.get("content") if msg.get("content") is not None else "",
+                        "tool_calls": tool_calls,
+                    }
+                    if "reasoning_content" in msg and msg.get("reasoning_content") is not None:
+                        assistant_tool_msg["reasoning_content"] = msg["reasoning_content"]
+                    working_messages.append(assistant_tool_msg)
                     for tc in tool_calls:
                         tc_id = str(tc.get("id") or f"call_{steps_count}_{uuid.uuid4().hex[:6]}") if isinstance(tc, dict) else f"call_{steps_count}"
                         fn_obj = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else {}

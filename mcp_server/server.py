@@ -9,7 +9,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import FastMCP as _MCPServerClass
+except ModuleNotFoundError:
+    # MCP Python SDK 2.x renamed FastMCP -> MCPServer
+    from mcp.server.mcpserver import MCPServer as _MCPServerClass
 from mcp.types import CallToolResult, TextContent
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -69,7 +73,54 @@ OPEN_DASHBOARD_META: dict[str, Any] = {
 
 APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
 
-mcp = FastMCP("zero-g-offload-monitor")
+_MCP_V2_FIELDS = "is_error" in getattr(CallToolResult, "model_fields", {})
+
+
+class _CompatCallToolResult(CallToolResult):
+    """Expose both mcp 1.x camelCase and mcp 2.x snake_case attributes seamlessly."""
+
+    if _MCP_V2_FIELDS and "isError" not in getattr(CallToolResult, "model_fields", {}):
+
+        @property
+        def isError(self) -> bool:  # noqa: N802
+            return bool(self.is_error)
+
+        @property
+        def structuredContent(self) -> dict[str, Any] | None:  # noqa: N802
+            return self.structured_content
+
+    elif not _MCP_V2_FIELDS and "is_error" not in getattr(CallToolResult, "model_fields", {}):
+
+        @property
+        def is_error(self) -> bool:
+            return bool(self.isError)
+
+        @property
+        def structured_content(self) -> dict[str, Any] | None:
+            return self.structuredContent
+
+
+def _tool_result(
+    text: str,
+    *,
+    structured_content: dict[str, Any] | None = None,
+    is_error: bool = False,
+) -> CallToolResult:
+    kwargs: dict[str, Any] = {
+        "content": [TextContent(type="text", text=text)],
+    }
+    if _MCP_V2_FIELDS:
+        kwargs["is_error"] = is_error
+        if structured_content is not None:
+            kwargs["structured_content"] = structured_content
+    else:
+        kwargs["isError"] = is_error
+        if structured_content is not None:
+            kwargs["structuredContent"] = structured_content
+    return _CompatCallToolResult(**kwargs)
+
+
+mcp = _MCPServerClass("zero-g-offload-monitor")
 
 
 def assemble_dashboard_state(
@@ -241,10 +292,7 @@ def open_dashboard() -> CallToolResult:
     """Open the Zero-G Offload dashboard."""
     state = assemble_dashboard_state()
     debug_log("mcp", "open_dashboard", {"provider": state["active_provider"], "ready": state["doctor"]["ready"]})
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state), structured_content=state)
 
 
 @mcp.tool(
@@ -285,7 +333,7 @@ def get_offload_status(
                 "ready": bool(phealth.get("ready")),
             }
         except ValueError as exc:
-            return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+            return _tool_result(str(exc), is_error=True)
 
     blocked = policy_block is not None
     overall_ready = bool(checked_provider["ready"] and not blocked)
@@ -320,10 +368,7 @@ def get_offload_status(
         f"¥{payload['today']['cost_cny']:.2f}, blocked={blocked}"
     )
     debug_log("mcp", "get_offload_status", {"ready": overall_ready, "provider": checked_provider["id"], "blocked": blocked})
-    return CallToolResult(
-        content=[TextContent(type="text", text=summary_line)],
-        structuredContent=payload,
-    )
+    return _tool_result(summary_line, structured_content=payload)
 
 
 @mcp.tool(
@@ -336,9 +381,9 @@ def get_usage_summary(period: str = "today", top_conversations: int = 5) -> Call
     valid_periods = ("today", "this_week", "this_month", "all_time")
     clean_period = (period or "today").strip()
     if clean_period not in valid_periods:
-        return CallToolResult(
-            content=[TextContent(type="text", text=f"Invalid period '{clean_period}'; choose from {', '.join(valid_periods)}.")],
-            isError=True,
+        return _tool_result(
+            f"Invalid period '{clean_period}'; choose from {', '.join(valid_periods)}.",
+            is_error=True,
         )
 
     top_n = max(0, min(20, int(top_conversations)))
@@ -374,10 +419,7 @@ def get_usage_summary(period: str = "today", top_conversations: int = 5) -> Call
         f"{sym}{cost_val:.2f}."
     )
     debug_log("mcp", "get_usage_summary", {"period": clean_period, "calls": bucket["calls"]})
-    return CallToolResult(
-        content=[TextContent(type="text", text=line)],
-        structuredContent=payload,
-    )
+    return _tool_result(line, structured_content=payload)
 
 
 @mcp.tool(
@@ -388,10 +430,7 @@ def get_usage_summary(period: str = "today", top_conversations: int = 5) -> Call
 def app_get_dashboard_state(include_debug: bool | None = None) -> CallToolResult:
     """App-only tool for live polling and manual refresh."""
     state = assemble_dashboard_state(include_debug=include_debug)
-    return CallToolResult(
-        content=[TextContent(type="text", text="ok")],
-        structuredContent=state,
-    )
+    return _tool_result("ok", structured_content=state)
 
 
 @mcp.tool(
@@ -415,12 +454,9 @@ def app_update_settings(ui: dict[str, Any], enabled: bool | None = None) -> Call
             debug_log("mcp", "app_update_settings", {"ui": saved["ui"], "enabled": saved["policy"]["enabled"]})
     except ValueError as exc:
         debug_log("mcp", "app_update_settings_error", {"error": str(exc)})
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state(include_debug=saved["ui"]["show_call_details"])
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Settings saved"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Settings saved"), structured_content=state)
 
 
 def _open_path_in_os(target: Path) -> None:
@@ -445,11 +481,8 @@ def app_open_config_file() -> CallToolResult:
     try:
         _open_path_in_os(settings_path)
     except OSError as exc:
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
-    return CallToolResult(
-        content=[TextContent(type="text", text=str(settings_path))],
-        structuredContent={"settings_file": str(settings_path)},
-    )
+        return _tool_result(str(exc), is_error=True)
+    return _tool_result(str(settings_path), structured_content={"settings_file": str(settings_path)})
 
 
 @mcp.tool(
@@ -460,7 +493,7 @@ def app_open_config_file() -> CallToolResult:
 def app_open_run_log(log_file: str) -> CallToolResult:
     """App-only tool to open a recorded .jsonl execution log after verifying it exists in telemetry."""
     if not log_file or not str(log_file).strip():
-        return CallToolResult(content=[TextContent(type="text", text="Missing log_file")], isError=True)
+        return _tool_result("Missing log_file", is_error=True)
     target = Path(log_file).expanduser().resolve()
     known_logs: set[str] = set()
     for rec in load_usage_records():
@@ -471,18 +504,15 @@ def app_open_run_log(log_file: str) -> CallToolResult:
             except OSError:
                 continue
     if str(target) not in known_logs or target.suffix != ".jsonl" or not target.is_file():
-        return CallToolResult(
-            content=[TextContent(type="text", text="Log file is not registered in usage history or does not exist.")],
-            isError=True,
+        return _tool_result(
+            "Log file is not registered in usage history or does not exist.",
+            is_error=True,
         )
     try:
         _open_path_in_os(target)
     except OSError as exc:
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
-    return CallToolResult(
-        content=[TextContent(type="text", text=str(target))],
-        structuredContent={"log_file": str(target)},
-    )
+        return _tool_result(str(exc), is_error=True)
+    return _tool_result(str(target), structured_content={"log_file": str(target)})
 
 
 @mcp.tool(
@@ -499,11 +529,8 @@ def app_open_debug_log() -> CallToolResult:
     try:
         _open_path_in_os(log_path)
     except OSError as exc:
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
-    return CallToolResult(
-        content=[TextContent(type="text", text=str(log_path))],
-        structuredContent={"debug_log_file": str(log_path)},
-    )
+        return _tool_result(str(exc), is_error=True)
+    return _tool_result(str(log_path), structured_content={"debug_log_file": str(log_path)})
 
 
 @mcp.tool(
@@ -518,12 +545,9 @@ def app_apply_preset(intensity: str) -> CallToolResult:
         debug_log("mcp", "app_apply_preset", {"intensity": intensity})
     except ValueError as exc:
         debug_log("mcp", "app_apply_preset_error", {"intensity": intensity, "error": str(exc)})
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Preset applied"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Preset applied"), structured_content=state)
 
 
 @mcp.tool(
@@ -538,12 +562,9 @@ def app_update_policy(policy: dict[str, Any]) -> CallToolResult:
         debug_log("mcp", "app_update_policy", {"intensity": saved["intensity"], "enabled": saved["enabled"]})
     except ValueError as exc:
         debug_log("mcp", "app_update_policy_error", {"error": str(exc)})
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Policy updated"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Policy updated"), structured_content=state)
 
 
 @mcp.tool(
@@ -558,12 +579,9 @@ def app_set_active_provider(provider_id: str) -> CallToolResult:
         debug_log("mcp", "app_set_active_provider", {"provider_id": provider_id})
     except ValueError as exc:
         debug_log("mcp", "app_set_active_provider_error", {"provider_id": provider_id, "error": str(exc)})
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Provider switched"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Provider switched"), structured_content=state)
 
 
 @mcp.tool(
@@ -578,12 +596,9 @@ def app_set_fallback_provider(provider_id: str = "") -> CallToolResult:
         debug_log("mcp", "app_set_fallback_provider", {"provider_id": provider_id})
     except ValueError as exc:
         debug_log("mcp", "app_set_fallback_provider_error", {"provider_id": provider_id, "error": str(exc)})
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Fallback switched"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Fallback switched"), structured_content=state)
 
 
 @mcp.tool(
@@ -598,12 +613,9 @@ def app_set_role_provider(role: str, provider_id: str = "") -> CallToolResult:
         debug_log("mcp", "app_set_role_provider", {"role": role, "provider_id": provider_id})
     except ValueError as exc:
         debug_log("mcp", "app_set_role_provider_error", {"role": role, "provider_id": provider_id, "error": str(exc)})
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Role routing updated"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Role routing updated"), structured_content=state)
 
 
 @mcp.tool(
@@ -641,11 +653,11 @@ def app_upsert_provider(
         debug_log("mcp", "app_upsert_provider", {"provider_id": pid, "adapter": saved_entry.get("adapter"), "model": saved_model, "api_key_updated": bool(api_key and api_key.strip()), "price_updated": bool(isinstance(model_price, dict) and saved_model)})
     except ValueError as exc:
         debug_log("mcp", "app_upsert_provider_error", {"provider_id": provider_id, "error": str(exc)})
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Provider saved", provider_id=provider_id))],
-        structuredContent=state,
+    return _tool_result(
+        _summary_text(state, "Provider saved", provider_id=provider_id),
+        structured_content=state,
     )
 
 
@@ -661,11 +673,11 @@ def app_delete_provider(provider_id: str) -> CallToolResult:
         debug_log("mcp", "app_delete_provider", {"provider_id": provider_id})
     except ValueError as exc:
         debug_log("mcp", "app_delete_provider_error", {"provider_id": provider_id, "error": str(exc)})
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Provider deleted", provider_id=provider_id))],
-        structuredContent=state,
+    return _tool_result(
+        _summary_text(state, "Provider deleted", provider_id=provider_id),
+        structured_content=state,
     )
 
 
@@ -689,12 +701,9 @@ def app_update_pricing(
             }
         )
     except ValueError as exc:
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Pricing updated"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Pricing updated"), structured_content=state)
 
 
 @mcp.tool(
@@ -707,12 +716,9 @@ def app_set_display_currency(display_currency: str) -> CallToolResult:
     try:
         set_display_currency(display_currency)
     except ValueError as exc:
-        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+        return _tool_result(str(exc), is_error=True)
     state = assemble_dashboard_state()
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Currency switched"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Currency switched"), structured_content=state)
 
 
 @mcp.tool(
@@ -725,10 +731,7 @@ def app_sync_pricing() -> CallToolResult:
     sync_online_pricing()
     state = assemble_dashboard_state()
     debug_log("mcp", "app_sync_pricing", {"models": len(state["pricing"].get("models", {}))})
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Online pricing synced"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Online pricing synced"), structured_content=state)
 
 
 @mcp.tool(
@@ -740,10 +743,7 @@ def app_run_doctor(live: bool = False) -> CallToolResult:
     """App-only tool to run environment diagnostics without exposing secret values."""
     state = assemble_dashboard_state(live_doctor=live)
     debug_log("mcp", "app_run_doctor", {"live": live, "ready": state["doctor"]["ready"], "provider": state["doctor"]["active_provider"]})
-    return CallToolResult(
-        content=[TextContent(type="text", text=_summary_text(state, "Environment test finished"))],
-        structuredContent=state,
-    )
+    return _tool_result(_summary_text(state, "Environment test finished"), structured_content=state)
 
 
 if __name__ == "__main__":

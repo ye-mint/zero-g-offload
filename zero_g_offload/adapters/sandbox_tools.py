@@ -236,9 +236,13 @@ def _tool_grep_search(ctx: SandboxContext, args: dict[str, Any]) -> str:
     hits: list[str] = []
     for fpath in files:
         try:
-            if fpath.stat().st_size > _MAX_GREP_FILE_BYTES:
+            safe_file = ctx.resolve_path(str(fpath), for_write=False)
+        except PermissionError:
+            continue
+        try:
+            if not safe_file.is_file() or safe_file.stat().st_size > _MAX_GREP_FILE_BYTES:
                 continue
-            chunk = fpath.read_bytes()
+            chunk = safe_file.read_bytes()
         except OSError:
             continue
         if b"\x00" in chunk[:2048]:

@@ -5,7 +5,7 @@
 **替你的主代理卸载繁重编码负担。**  
 Zero-G Offload 是一款由规则与策略驱动的子代理卸载引擎、上下文负载控制器、双币种成本核算工具与交互式 MCP App 控制面板，兼容 **Antigravity**、**Claude Code**、**OpenAI Codex**、**Zed / JetBrains（ACP）**、**DeepSeek Harness**、**WorkBuddy** 与本地 CLI 工作流。
 
-[![Release](https://img.shields.io/badge/Release-v3.4.0-6366f1)](https://github.com/ye-mint/zero-g-offload/releases)
+[![Release](https://img.shields.io/badge/Release-v3.4.1-6366f1)](https://github.com/ye-mint/zero-g-offload/releases)
 [![Protocols](https://img.shields.io/badge/Protocols-MCP%20%7C%20ACP%20%7C%20CLI-3b82f6)](#多生态协议兼容)
 [![UI Languages](https://img.shields.io/badge/i18n-zh--CN%20%7C%20zh--TW%20%7C%20en--US-10b981)](#交互式控制面板)
 [![Changelog](https://img.shields.io/badge/文档-更新日志-0ea5e9)](CHANGELOG.md)
@@ -52,7 +52,7 @@ Zero-G Offload 采用**主代理自主判断 + 策略硬熔断**的协同路由�
 ### 1. 一键安装（发行版压缩包 / 脚本 / AI 自动安装）
 
 **方式 A —— 下载预构建插件压缩包（无需 Git 与 Node.js）：**
-前往 [**GitHub Releases**](https://github.com/ye-mint/zero-g-offload/releases/latest) 下载 `zero-g-offload-v3.4.0-plugin.zip`，将其中的 `zero-g-offload/` 解压至 `%USERPROFILE%\.gemini\config\plugins\`（Windows）或 `~/.gemini/config/plugins/`（macOS / Linux），随后运行一次目录内的 `install.ps1` 或 `install.sh` 即可自动校验 Python `mcp` 依赖并生成 `.env`。
+前往 [**GitHub Releases**](https://github.com/ye-mint/zero-g-offload/releases/latest) 下载 `zero-g-offload-v3.4.1-plugin.zip`，将其中的 `zero-g-offload/` 解压至 `%USERPROFILE%\.gemini\config\plugins\`（Windows）或 `~/.gemini/config/plugins/`（macOS / Linux），随后运行一次目录内的 `install.ps1` 或 `install.sh` 即可自动校验 Python `mcp` 依赖并生成 `.env`。
 
 **方式 B —— Windows（PowerShell 克隆安装）：**
 ```powershell

@@ -175,7 +175,7 @@ interface DashboardState {
   };
 }
 
-const app = new App({ name: 'Zero-G Offload', version: '3.4.0' }, {});
+const app = new App({ name: 'Zero-G Offload', version: '3.4.1' }, {});
 
 let currentState: DashboardState | null = null;
 let currentLang: LanguageCode = 'zh-CN';
@@ -196,6 +196,8 @@ let settingsModalOpen = false;
 let policyModalOpen = false;
 let modalEditId: string | null = null;
 let modalMode: 'preset' | 'custom' = 'preset';
+let priceInputsDirty = false;
+let modalPriceCurrency: 'USD' | 'CNY' = 'USD';
 let quotaMode: 'tokens' | 'cost' = 'cost';
 let draftDelegationMode: 'auto' | 'threshold' = 'auto';
 let draftDailyTokenLimit = 0;
@@ -1021,16 +1023,43 @@ function getActiveModelCnyPer1M(state: DashboardState): number {
   return blended > 0 ? blended : 2.0;
 }
 
-function prefillPriceInputs(model: string): void {
-  if (!currentState) return;
-  const entry = matchModelPriceEntry(model, currentState.pricing.models || {});
+function findExactModelPriceEntry(model: string, models: Record<string, PricingModelEntry>): PricingModelEntry | null {
+  const clean = (model || '').trim();
+  if (!clean || clean === '_default') return null;
+  if (models[clean]) return models[clean];
+  const lower = clean.toLowerCase();
+  for (const [k, v] of Object.entries(models)) {
+    if (k !== '_default' && k.toLowerCase() === lower) return v;
+  }
+  return null;
+}
+
+function prefillPriceInputs(model: string, localFree = false): void {
+  priceInputsDirty = false;
   const inEl = el<HTMLInputElement>('priceInputPer1M');
   const crEl = el<HTMLInputElement>('priceCachePer1M');
   const outEl = el<HTMLInputElement>('priceOutputPer1M');
-  if (entry && model.trim()) {
-    inEl.value = String(entry.input_per_1m ?? '');
-    crEl.value = String(entry.cache_read_per_1m ?? 0);
-    outEl.value = String(entry.output_per_1m ?? '');
+  if (!currentState || localFree) {
+    modalPriceCurrency = 'USD';
+    inEl.value = '';
+    crEl.value = '';
+    outEl.value = '';
+    inEl.placeholder = '0';
+    crEl.placeholder = '0';
+    outEl.placeholder = '0';
+    return;
+  }
+  const models = currentState.pricing.models || {};
+  const exact = findExactModelPriceEntry(model, models);
+  const fallback = matchModelPriceEntry(model, models);
+  modalPriceCurrency = exact?.currency === 'CNY' ? 'CNY' : 'USD';
+  inEl.placeholder = String(fallback?.input_per_1m ?? '0.30');
+  crEl.placeholder = String(fallback?.cache_read_per_1m ?? '0.03');
+  outEl.placeholder = String(fallback?.output_per_1m ?? '1.20');
+  if (exact) {
+    inEl.value = String(exact.input_per_1m ?? '');
+    crEl.value = String(exact.cache_read_per_1m ?? 0);
+    outEl.value = String(exact.output_per_1m ?? '');
   } else {
     inEl.value = '';
     crEl.value = '';
@@ -1324,7 +1353,7 @@ function syncPresetVendorSelection(fillModelAndLabel: boolean): void {
   if (fillModelAndLabel) {
     el<HTMLInputElement>('presetModelInput').value = info.default_model;
     el<HTMLInputElement>('presetLabelInput').value = tDynamic(currentLang, `vendor_${info.vendor}`, info.label);
-    prefillPriceInputs(info.default_model);
+    prefillPriceInputs(info.default_model, info.vendor === 'ollama');
   }
 }
 
@@ -1363,7 +1392,11 @@ function openApiModal(prov: ProviderItem | null): void {
       el<HTMLInputElement>('customCommandInput').value = [prov.command, ...(prov.args_template || [])].filter(Boolean).join(' ');
       el<HTMLInputElement>('customSecretInput').value = '';
     }
-    prefillPriceInputs(prov.model || '');
+    const isLocalFree = prov.vendor === 'ollama'
+      || prov.id === 'ollama'
+      || prov.id.startsWith('ollama-')
+      || (prov.base_url || '').includes(':11434');
+    prefillPriceInputs(prov.model || '', isLocalFree);
   } else {
     el<HTMLHeadingElement>('apiModalTitle').textContent = t(currentLang, 'apiModalAdd');
     delBtn.style.display = 'none';
@@ -1523,9 +1556,9 @@ async function saveModalApi(): Promise<void> {
   const rawIn = el<HTMLInputElement>('priceInputPer1M').value.trim();
   const rawCr = el<HTMLInputElement>('priceCachePer1M').value.trim();
   const rawOut = el<HTMLInputElement>('priceOutputPer1M').value.trim();
-  const modelPrice = (rawIn !== '' || rawCr !== '' || rawOut !== '')
+  const modelPrice = (priceInputsDirty && (rawIn !== '' || rawCr !== '' || rawOut !== ''))
     ? {
-        currency: 'USD',
+        currency: modalPriceCurrency,
         input_per_1m: rawIn !== '' ? Math.max(0, Number(rawIn)) : 0,
         cache_read_per_1m: rawCr !== '' ? Math.max(0, Number(rawCr)) : 0,
         output_per_1m: rawOut !== '' ? Math.max(0, Number(rawOut)) : 0,
@@ -1827,16 +1860,45 @@ function setupListeners(): void {
     if (!modalEditId) {
       modalMode = 'preset';
       syncModalModeUI();
+      prefillPriceInputs(
+        el<HTMLInputElement>('presetModelInput').value,
+        el<HTMLSelectElement>('presetVendorSelect').value === 'ollama',
+      );
     }
   });
   el<HTMLButtonElement>('modeTabCustom').addEventListener('click', () => {
     if (!modalEditId) {
       modalMode = 'custom';
       syncModalModeUI();
+      prefillPriceInputs(
+        el<HTMLInputElement>('customModelInput').value,
+        el<HTMLInputElement>('customBaseUrlInput').value.includes(':11434'),
+      );
     }
   });
   el<HTMLSelectElement>('presetVendorSelect').addEventListener('change', () => syncPresetVendorSelection(true));
   el<HTMLSelectElement>('customAdapterSelect').addEventListener('change', syncCustomProtocolFields);
+  for (const priceInputId of ['priceInputPer1M', 'priceCachePer1M', 'priceOutputPer1M']) {
+    el<HTMLInputElement>(priceInputId).addEventListener('input', () => {
+      priceInputsDirty = true;
+    });
+  }
+  el<HTMLInputElement>('presetModelInput').addEventListener('input', () => {
+    if (!priceInputsDirty) {
+      prefillPriceInputs(
+        el<HTMLInputElement>('presetModelInput').value,
+        el<HTMLSelectElement>('presetVendorSelect').value === 'ollama',
+      );
+    }
+  });
+  el<HTMLInputElement>('customModelInput').addEventListener('input', () => {
+    if (!priceInputsDirty) {
+      prefillPriceInputs(
+        el<HTMLInputElement>('customModelInput').value,
+        el<HTMLInputElement>('customBaseUrlInput').value.includes(':11434'),
+      );
+    }
+  });
   el<HTMLButtonElement>('apiModalSaveBtn').addEventListener('click', () => void saveModalApi());
   el<HTMLButtonElement>('apiModalDeleteBtn').addEventListener('click', () => void removeProviderFromModal());
 }

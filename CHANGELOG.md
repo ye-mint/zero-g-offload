@@ -4,6 +4,18 @@ All notable feature updates and release highlights for **AGY Zero-G Offload** ar
 
 ---
 
+## [v3.4.1] - 2026-12-20
+
+### 问题修复与兼容性加固 / Bug Fixes & Compatibility
+
+- **兼容 MCP Python SDK `1.x` 与 `2.x`（Dual MCP SDK Compatibility）**：适配上游 `mcp 2.x` 将 `FastMCP` 重命名为 `MCPServer` 及 `CallToolResult` 字段下划线化的破坏性变更，新老 Python 环境均可直接运行；CI 矩阵新增 `1.x` + `2.x` 双版本自动化校验。
+- **修复 ACP 服务端 Windows 非 UTF-8 管道崩溃与会话角色丢失**：为 `acp_server/server.py` 的 `stdin` / `stdout` 强制启用 UTF-8 流重配，修复在默认 `cp936` / `cp1252` 管道下收发中文与特殊符号时的 `UnicodeEncodeError`；同时修复 `session/prompt` 未继承 `session/new` 设定的 `role` 与 `mode` 的问题。
+- **修复思考模型（`deepseek-reasoner` / Kimi）多步工具调用 `HTTP 400`**：在单轮 HTTP 工具循环内原样回传 `assistant` 消息中的 `reasoning_content`，并在跨轮落盘时自动剥离。
+- **修复前端 API 弹窗单价误固化与币种覆盖**：仅当用户实际修改单价输入框时才写入自定义单价，避免将 `_default` 兜底价或本地免费 Ollama 模型误固化至 `pricing.json`，同时保留模型原有 `CNY` / `USD` 计价币种。
+- **沙箱符号链接复核与只读日志目录统一**：`grep_search` 对扫描到的子文件统一经 `resolve_path` 复核真实目标路径，防止通过文件符号链接越界读取工作区外文件或 `.env`；统一 `DSH_READONLY_LOGS_DIR` 在 CLI 与 HTTP 会话恢复中的路径解析。
+
+---
+
 ## [v3.4.0] - 2026-12-20
 
 ### 核心功能更新 / Feature Updates

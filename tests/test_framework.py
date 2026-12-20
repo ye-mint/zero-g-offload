@@ -1963,9 +1963,9 @@ class TestUniversalPluginFramework(unittest.TestCase):
                     self.assertIsInstance(other_val, str, f"{lang}.{key} type mismatch")
                     self.assertEqual(set(ph_re.findall(other_val)), base_ph, f"{lang}.{key} placeholder mismatch")
 
-        self.assertEqual(__version__, "3.4.0")
+        self.assertEqual(__version__, "3.4.1")
         html = dashboard_html()
-        self.assertIn("3.4.0", html)
+        self.assertIn("3.4.1", html)
         self.assertIn("roleRoutingBar", html)
         self.assertIn("priceInputPer1M", html)
 
@@ -1973,8 +1973,8 @@ class TestUniversalPluginFramework(unittest.TestCase):
         import zipfile
         from scripts.package_plugin import build_plugin_bundle
 
-        out_zip = self.root / "zero-g-offload-v3.4.0-plugin.zip"
-        summary = build_plugin_bundle(output_path=out_zip, version="3.4.0")
+        out_zip = self.root / "zero-g-offload-v3.4.1-plugin.zip"
+        summary = build_plugin_bundle(output_path=out_zip, version="3.4.1")
         self.assertEqual(summary["status"], "ok")
         self.assertTrue(out_zip.is_file())
         self.assertGreater(summary["size_bytes"], 50_000)
@@ -1986,6 +1986,204 @@ class TestUniversalPluginFramework(unittest.TestCase):
         self.assertIn("zero-g-offload/ui/dist/dashboard.html", names)
         self.assertNotIn("zero-g-offload/.env", names)
         self.assertFalse(any("/data/" in n or "/node_modules/" in n or "/tests/" in n for n in names))
+
+    def test_mcp_v1_v2_dual_sdk_compat(self) -> None:
+        import asyncio
+        from mcp_server.server import mcp as mcp_srv
+
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        ok_res = get_offload_status()
+        # Both camelCase (mcp 1.x) and snake_case (mcp 2.x) properties must work identically
+        self.assertIs(ok_res.isError, False)
+        self.assertIs(ok_res.is_error, False)
+        self.assertEqual(ok_res.structuredContent, ok_res.structured_content)
+        self.assertTrue(ok_res.structured_content["ready"])
+
+        err_res = get_usage_summary(period="bad_period")
+        self.assertIs(err_res.isError, True)
+        self.assertIs(err_res.is_error, True)
+
+        async def _check_mcp_runtime() -> None:
+            tools = await mcp_srv.list_tools()
+            tool_names = {t.name for t in tools}
+            self.assertIn("open_dashboard", tool_names)
+            self.assertIn("get_offload_status", tool_names)
+            resources = await mcp_srv.list_resources()
+            self.assertTrue(any(str(r.uri) == APP_URI for r in resources))
+            res_contents = await mcp_srv.read_resource(APP_URI)
+            self.assertTrue(len(res_contents) >= 1)
+            await mcp_srv.call_tool("get_offload_status", {})
+
+        asyncio.run(_check_mcp_runtime())
+
+    def test_v341_bugfix_regressions(self) -> None:
+        # 1) Reasoning model (deepseek-reasoner) tool loop MUST echo reasoning_content intra-turn,
+        #    and omit reasoning_content when saving cross-turn session history.
+        step_bodies: list[dict] = []
+        ws = self.root / "reasoner_ws"
+        ws.mkdir()
+        (ws / "note.txt").write_text("hello-reasoner", encoding="utf-8")
+
+        class _ReasonerHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                req_json = json.loads(self.rfile.read(ln).decode("utf-8"))
+                step_bodies.append(req_json)
+                if len(step_bodies) == 1:
+                    resp = {
+                        "id": "r-1",
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "reasoning_content": "先读取 note.txt 确认内容",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_r1",
+                                            "type": "function",
+                                            "function": {"name": "read_file", "arguments": json.dumps({"path": "note.txt"})},
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                    }
+                else:
+                    # Enforce DeepSeek API contract: assistant tool_calls msg MUST include reasoning_content
+                    asst_msgs = [m for m in req_json["messages"] if m.get("role") == "assistant" and m.get("tool_calls")]
+                    if not asst_msgs or "reasoning_content" not in asst_msgs[0]:
+                        err = b'{"error":{"message":"Missing reasoning_content field in the assistant message"}}'
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    resp = {
+                        "id": "r-2",
+                        "choices": [{"message": {"role": "assistant", "content": "读取成功：hello-reasoner", "reasoning_content": "已完成"}}],
+                        "usage": {"prompt_tokens": 80, "completion_tokens": 15, "total_tokens": 95},
+                    }
+                raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _ReasonerHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            upsert_provider(
+                "ds-reasoner",
+                {
+                    "label": "DS Reasoner",
+                    "adapter": "openai_compat",
+                    "model": "deepseek-reasoner",
+                    "base_url": f"http://127.0.0.1:{port}/v1",
+                    "api_key_env": "",
+                },
+            )
+            rc_r, res_r = self.run_cli(
+                [
+                    "run",
+                    "--provider",
+                    "ds-reasoner",
+                    "--workdir",
+                    str(ws),
+                    "--task-name",
+                    "reason-t1",
+                    "--role",
+                    "researcher",
+                    "--task",
+                    "检查 note.txt",
+                ]
+            )
+            self.assertEqual(rc_r, 0)
+            self.assertIn("hello-reasoner", res_r["final_message"])
+            # Readonly logs must be written inside DSH_READONLY_LOGS_DIR
+            ro_dir = Path(os.environ["DSH_READONLY_LOGS_DIR"]).resolve()
+            self.assertEqual(Path(res_r["log_file"]).resolve().parent, ro_dir)
+            sess_files = list((ro_dir / "sessions").glob("*.json"))
+            self.assertEqual(len(sess_files), 1)
+            saved_msgs = json.loads(sess_files[0].read_text(encoding="utf-8"))["messages"]
+            self.assertTrue(all("reasoning_content" not in m for m in saved_msgs))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2) ACP session/new role & mode must persist into session/prompt without re-passing role/mode,
+        #    and ACP stdio subprocess must survive cp1252 pipe encoding with Chinese/symbol payloads.
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        disp = AcpDispatcher()
+        s_new = disp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/new",
+                "params": {"cwd": str(ws), "role": "researcher", "mode": "read-only"},
+            }
+        )
+        sid = s_new["result"]["sessionId"]
+        s_prompt = disp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/prompt",
+                "params": {"sessionId": sid, "prompt": "保持只读会话角色"},
+            }
+        )
+        self.assertEqual(s_prompt["result"]["stopReason"], "end_turn")
+        s_loaded = disp.handle_request({"jsonrpc": "2.0", "id": 12, "method": "session/load", "params": {"sessionId": sid}})
+        self.assertEqual(s_loaded["result"]["role"], "researcher")
+        self.assertEqual(s_loaded["result"]["mode"], "read-only")
+
+        cp_env = dict(os.environ)
+        cp_env.pop("PYTHONUTF8", None)
+        cp_env["PYTHONIOENCODING"] = "cp1252"
+        acp_lines = "\n".join(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "zero_g/preflight", "params": {"prompt": "中文 • ★ ¥ 编码校验"}}),
+            ]
+        ).encode("utf-8") + b"\n"
+        acp_proc = subprocess.run(
+            [sys.executable, str(PLUGIN_ROOT / "acp_server" / "server.py")],
+            input=acp_lines,
+            capture_output=True,
+            env=cp_env,
+            timeout=15,
+        )
+        self.assertEqual(acp_proc.returncode, 0, acp_proc.stderr.decode("utf-8", "replace"))
+        out_objs = [json.loads(ln) for ln in acp_proc.stdout.decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(out_objs), 2)
+        self.assertTrue(out_objs[1]["result"]["dry_run"])
+
+        # 3) grep_search must refuse files that resolve outside workdir (e.g. symlink escape)
+        outside_secret = self.root / "outside_secret.txt"
+        outside_secret.write_text("TOP_SECRET_MARKER_999", encoding="utf-8")
+        inside_link = ws / "escaped_link.txt"
+        symlink_created = False
+        try:
+            os.symlink(outside_secret, inside_link)
+            symlink_created = True
+        except OSError:
+            pass
+        ctx = SandboxContext(ws, mode="read-only")
+        if symlink_created:
+            grep_out = execute_sandbox_tool(ctx, "grep_search", {"pattern": "TOP_SECRET_MARKER_999"})
+            self.assertNotIn("TOP_SECRET_MARKER_999", grep_out)
+        # Also verify direct .env inside workdir is skipped by grep_search
+        (ws / ".env").write_text("TOP_SECRET_MARKER_999=1\n", encoding="utf-8")
+        grep_env_out = execute_sandbox_tool(ctx, "grep_search", {"pattern": "TOP_SECRET_MARKER_999"})
+        self.assertNotIn("TOP_SECRET_MARKER_999", grep_env_out)
 
 
 if __name__ == "__main__":

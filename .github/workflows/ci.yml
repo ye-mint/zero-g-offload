@@ -13,6 +13,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.11"]
+        mcp-spec: ["mcp>=2"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+            mcp-spec: "mcp>=1.2,<2"
 
     runs-on: ${{ matrix.os }}
 
@@ -31,7 +36,7 @@ jobs:
           node-version: "20"
 
       - name: Install Python dependencies
-        run: python -m pip install --upgrade pip mcp
+        run: python -m pip install --upgrade pip "${{ matrix.mcp-spec }}"
 
       - name: Build Dashboard UI bundle
         working-directory: ui

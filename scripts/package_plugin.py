@@ -211,6 +211,8 @@ def build_plugin_bundle(
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Package Zero-G Offload prebuilt plugin zip.")
     parser.add_argument(
         "--output",
