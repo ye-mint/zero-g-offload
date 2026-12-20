@@ -5,8 +5,10 @@
 **Lift heavy coding weight off your primary agent.**  
 Zero-G Offload is a rule-governed subagent delegation engine, context-load governor, dual-currency cost accountant, and interactive MCP App dashboard for **Antigravity**, **Claude Code**, **OpenAI Codex**, **Zed / JetBrains (ACP)**, **DeepSeek Harness**, **WorkBuddy**, and CLI workflows.
 
+[![Release](https://img.shields.io/badge/Release-v3.4.0-6366f1)](https://github.com/ye-mint/zero-g-offload/releases)
 [![Protocols](https://img.shields.io/badge/Protocols-MCP%20%7C%20ACP%20%7C%20CLI-3b82f6)](#multi-framework-compatibility)
 [![UI Languages](https://img.shields.io/badge/i18n-zh--CN%20%7C%20zh--TW%20%7C%20en--US-10b981)](#interactive-dashboard)
+[![Changelog](https://img.shields.io/badge/Docs-Changelog-0ea5e9)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](LICENSE)
 
 <p align="center">
@@ -47,9 +49,12 @@ Zero-G Offload uses **cooperative, rule-governed routing**:
 
 Run these steps from the repository root (all paths use unified `/` separators):
 
-### 1. Install (Windows / macOS / Linux or AI-Assisted)
+### 1. Install (Release Plugin Bundle, Script, or AI-Assisted)
 
-**Windows (PowerShell):**
+**Option A — Prebuilt Release Zip (No Git / Node.js required):**
+Download `zero-g-offload-v3.4.0-plugin.zip` from [**GitHub Releases**](https://github.com/ye-mint/zero-g-offload/releases/latest), extract `zero-g-offload/` into `%USERPROFILE%\.gemini\config\plugins\` (Windows) or `~/.gemini/config/plugins/` (macOS / Linux), and run `install.ps1` / `install.sh` once to verify Python `mcp` & initialize `.env`.
+
+**Option B — Windows (PowerShell via Git):**
 ```powershell
 git clone https://github.com/ye-mint/zero-g-offload.git
 cd zero-g-offload
@@ -89,11 +94,20 @@ python scripts/zero_g_offload.py usage
 
 # 4) Validate policy/quota/provider readiness without spending tokens (--dry-run), or fan out via batch
 python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summarize repo" --dry-run
-python scripts/zero_g_offload.py batch --spec batch.json --max-workers 3 --progress
+python scripts/zero_g_offload.py batch --spec batch.json --max-workers 3 --progress --fallback-provider ollama
 python scripts/zero_g_offload.py import-logs --logs-dir .zero-g-logs
+python scripts/zero_g_offload.py gc --workdir . --max-age-days 30 --dry-run
 ```
 
-Inside MCP-enabled hosts (such as Antigravity), invoke `open_dashboard` (or click **Zero-G Offload**) to open the visual Control Panel, or call `get_offload_status` / `get_usage_summary` for compact JSON preflight and usage metrics.
+Inside MCP-enabled hosts (such as Antigravity), invoke `open_dashboard` (or click **Zero-G Offload**) to open the visual Control Panel, or call `get_offload_status` / `get_usage_summary` for compact JSON preflight and usage metrics. OpenAI-compatible HTTP providers (including Ollama) now feature both **stateful multi-turn sessions** (`run` + `resume`) with cache-friendly system prompts and a **mode-sandboxed tool-use loop** (`list_dir`, `read_file`, `grep_search`, plus `write_file`, `replace_in_file`, `run_command` in writable modes) with automatic fallback for non-tool endpoints. Non-resume runs support automatic failover via `fallback_provider`, and roles (`coder`, `researcher`, `tester`, `refactorer`) can be routed independently via `role_providers` / `providers --bind-role`.
+
+CLI operations work headless without opening the panel:
+
+```powershell
+python scripts/zero_g_offload.py providers --activate deepseek-harness --set-fallback ollama --bind-role researcher=ollama
+python scripts/zero_g_offload.py policy --preset balanced --limit-mode cost --daily-cost 50
+python scripts/zero_g_offload.py pricing --set-model my-custom-model --input-price 0.5 --output-price 2.0 --currency USD
+```
 
 ---
 
@@ -148,7 +162,7 @@ flowchart LR
 | **Antigravity** | Built-in MCP Plugin (`mcp_config.json`) | Auto-mounted under `$env:USERPROFILE/.gemini/config/plugins/zero-g-offload` as `zero-g-offload_monitor` |
 | **Claude Code** | MCP (`stdio`) | Add `mcp_server/server.py` to `.mcp.json` or `~/.claude.json` |
 | **OpenAI Codex** | MCP (`stdio`) | Add `[mcp_servers.zero_g_offload]` to `~/.codex/config.toml` |
-| **Zed / JetBrains / ACP Hosts** | ACP (`JSON-RPC 2.0 stdio`) | Point `agent_servers` to `acp_server/server.py` |
+| **Zed / JetBrains / ACP Hosts** | ACP (`JSON-RPC 2.0 stdio`) | Point `agent_servers` to `acp_server/server.py` (supports `session/load`, `session/cancel`, `zero_g/providers`, `zero_g/preflight`) |
 | **DeepSeek Harness / WorkBuddy / Scripts** | Unified CLI (`JSON stdout`) | Run `python scripts/zero_g_offload.py ...` |
 
 Generate ready-to-paste host snippets anytime:

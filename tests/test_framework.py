@@ -23,6 +23,7 @@ from acp_server.server import AcpDispatcher  # noqa: E402
 from zero_g_offload import __version__  # noqa: E402
 from zero_g_offload.adapters.base import ExecutionRequest  # noqa: E402
 from zero_g_offload.adapters.cli_adapters import ClaudeCodeAdapter, CodexCliAdapter  # noqa: E402
+from zero_g_offload.adapters.sandbox_tools import SandboxContext, execute_sandbox_tool  # noqa: E402
 from zero_g_offload.cli import main as cli_main  # noqa: E402
 from zero_g_offload.prompts import build_prompt  # noqa: E402
 from zero_g_offload.state import TaskStateStore  # noqa: E402
@@ -47,13 +48,18 @@ from zero_g_offload.pricing import (  # noqa: E402
 )
 from zero_g_offload.providers import (  # noqa: E402
     delete_provider,
+    get_fallback_provider,
+    get_provider,
     is_local_free_provider,
     load_providers,
     mask_secret,
     set_active_provider,
     set_env_secret,
+    set_fallback_provider,
+    set_role_provider,
     upsert_provider,
 )
+from zero_g_offload.runner import parse_ndjson_events  # noqa: E402
 from zero_g_offload.telemetry import (  # noqa: E402
     append_usage_record,
     detect_conversation_meta,
@@ -65,8 +71,11 @@ from mcp_server.server import (  # noqa: E402
     app_apply_preset,
     app_delete_provider,
     app_get_dashboard_state,
+    app_open_run_log,
     app_set_active_provider,
     app_set_display_currency,
+    app_set_fallback_provider,
+    app_set_role_provider,
     app_update_policy,
     app_update_pricing,
     app_update_settings,
@@ -230,6 +239,8 @@ class TestUniversalPluginFramework(unittest.TestCase):
         os.environ["DSH_PRICING_FILE"] = str(self.pricing_file)
         os.environ["DSH_SETTINGS_FILE"] = str(self.settings_file)
         os.environ["DSH_DEBUG_LOG_FILE"] = str(self.debug_log_file)
+        os.environ["DSH_ACP_SESSIONS_FILE"] = str(self.root / "acp_sessions.json")
+        os.environ["DSH_READONLY_LOGS_DIR"] = str(self.root / "readonly_logs")
         os.environ["DSH_OFFLINE_PRICING"] = "1"
 
     def tearDown(self) -> None:
@@ -1251,6 +1262,730 @@ class TestUniversalPluginFramework(unittest.TestCase):
 
         res_bad = get_usage_summary(period="invalid_period")
         self.assertTrue(res_bad.isError)
+
+    def test_stateful_openai_compat_multiturn_and_system_prompt(self) -> None:
+        captured_requests: list[dict] = []
+
+        class _CaptureHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured_requests.append(req_body)
+                turn_no = len(captured_requests)
+                payload = {
+                    "id": f"chatcmpl-{turn_no}",
+                    "choices": [{"message": {"role": "assistant", "content": f"第{turn_no}轮回复"}}],
+                    "usage": {
+                        "prompt_tokens": 100 * turn_no,
+                        "completion_tokens": 40,
+                        "total_tokens": 100 * turn_no + 40,
+                        "prompt_tokens_details": {"cached_tokens": 20},
+                    },
+                }
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, format, *args):  # noqa: A002, D401
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            upsert_provider(
+                "chat-oai",
+                {
+                    "label": "Stateful OAI",
+                    "adapter": "openai_compat",
+                    "model": "gpt-4o-mini",
+                    "base_url": f"http://127.0.0.1:{port}/v1",
+                    "api_key_env": "",
+                },
+            )
+            ro_src = self.root / "oai_ro_src"
+            ro_src.mkdir()
+            ro_logs = self.root / "oai_ro_logs"
+            rc1, r1 = self.run_cli(
+                [
+                    "run",
+                    "--provider",
+                    "chat-oai",
+                    "--workdir",
+                    str(ro_src),
+                    "--task-name",
+                    "oai-multi",
+                    "--role",
+                    "researcher",
+                    "--mode",
+                    "read-only",
+                    "--log-dir",
+                    str(ro_logs),
+                    "--task",
+                    "第一轮提问",
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(list(ro_src.iterdir()), [])
+            self.assertEqual(captured_requests[0]["messages"][0]["role"], "system")
+            self.assertIn("[权限边界]", captured_requests[0]["messages"][0]["content"])
+            self.assertEqual(captured_requests[0]["messages"][1], {"role": "user", "content": "第一轮提问"})
+
+            rc2, r2 = self.run_cli(
+                [
+                    "resume",
+                    "--provider",
+                    "chat-oai",
+                    "--workdir",
+                    str(ro_src),
+                    "--task-name",
+                    "oai-multi",
+                    "--log-dir",
+                    str(ro_logs),
+                    "--task",
+                    "第二轮追问",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(r2["session_id"], r1["session_id"])
+            self.assertEqual(r2["turns"], 2)
+            msgs_t2 = captured_requests[1]["messages"]
+            self.assertEqual([m["role"] for m in msgs_t2], ["system", "user", "assistant", "user"])
+            self.assertEqual(msgs_t2[2]["content"], "第1轮回复")
+            self.assertEqual(msgs_t2[3]["content"], "第二轮追问")
+            self.assertEqual(list(ro_src.iterdir()), [])
+
+            # Re-importing openai_*.jsonl parses http_response usage accurately
+            self.telemetry_file.unlink(missing_ok=True)
+            rc_imp, res_imp = self.run_cli(["import-logs", "--logs-dir", str(ro_logs)])
+            self.assertEqual(rc_imp, 0)
+            self.assertEqual(res_imp["imported"], 2)
+            imported = load_usage_records()
+            self.assertEqual(imported[0]["usage"]["cache_read_tokens"], 20)
+            self.assertEqual(imported[0]["usage"]["input_tokens"], 80)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_provider_failover_on_unreachable_and_no_resume_failover(self) -> None:
+        class _Fail503Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"overloaded"}')
+
+            def log_message(self, format, *args):  # noqa: A002, D401
+                return
+
+        bad_server = http.server.HTTPServer(("127.0.0.1", 0), _Fail503Handler)
+        bad_port = bad_server.server_address[1]
+        t_bad = threading.Thread(target=bad_server.serve_forever, daemon=True)
+        t_bad.start()
+        try:
+            self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+            upsert_provider(
+                "primary-503",
+                {
+                    "label": "Flaky HTTP",
+                    "adapter": "openai_compat",
+                    "model": "gpt-4o-mini",
+                    "base_url": f"http://127.0.0.1:{bad_port}/v1",
+                    "api_key_env": "",
+                },
+            )
+            res_fb_mcp = app_set_fallback_provider("deepseek-harness")
+            self.assertFalse(res_fb_mcp.isError)
+            self.assertEqual(res_fb_mcp.structuredContent["fallback_provider"], "deepseek-harness")
+            self.assertEqual(get_fallback_provider()[0], "deepseek-harness")
+
+            # Non-resume run fails over cleanly to fallback_provider
+            rc_fo, res_fo = self.run_cli(
+                ["run", "--provider", "primary-503", "--workdir", str(self.workdir), "--task", "触发故障转移"]
+            )
+            self.assertEqual(rc_fo, 0)
+            self.assertEqual(res_fo["provider_id"], "deepseek-harness")
+            self.assertEqual(res_fo["failover_from"], "primary-503")
+            recs = load_usage_records()
+            self.assertEqual(recs[-1]["failover_from"], "primary-503")
+
+            # Resume run must NOT silently fail over across providers
+            rc_res, res_res = self.run_cli(
+                [
+                    "resume",
+                    "--provider",
+                    "primary-503",
+                    "--session-id",
+                    "oa-existing-1",
+                    "--workdir",
+                    str(self.workdir),
+                    "--task",
+                    "续接不应跨供应商转移",
+                ]
+            )
+            self.assertEqual(rc_res, 1)
+            self.assertEqual(res_res["error_code"], "HTTP_503")
+            self.assertNotIn("failover_from", res_res)
+
+            # Deleting fallback provider automatically clears fallback_provider
+            set_active_provider("deepseek-harness")
+            set_fallback_provider("primary-503")
+            delete_provider("primary-503")
+            self.assertIsNone(get_fallback_provider())
+        finally:
+            bad_server.shutdown()
+            bad_server.server_close()
+
+    def test_pricing_default_models_backfill_and_efficiency_metrics(self) -> None:
+        # Simulate an older pricing.json missing newly shipped presets while customizing gpt-4o-mini
+        old_pricing = {
+            "display_currency": "CNY",
+            "usd_to_cny": 6.7,
+            "models": {
+                "gpt-4o-mini": {
+                    "currency": "USD",
+                    "input_per_1m": 0.99,
+                    "cache_read_per_1m": 0.01,
+                    "cache_write_per_1m": 0.0,
+                    "output_per_1m": 1.99,
+                },
+                "_default": {
+                    "currency": "USD",
+                    "input_per_1m": 0.30,
+                    "cache_read_per_1m": 0.03,
+                    "cache_write_per_1m": 0.0,
+                    "output_per_1m": 1.20,
+                },
+            },
+        }
+        self.pricing_file.write_text(json.dumps(old_pricing), encoding="utf-8")
+        loaded = load_pricing()
+        self.assertIn("kimi-k2", loaded["models"])
+        self.assertIn("deepseek-v3", loaded["models"])
+        self.assertIn("doubao-1-5-pro", loaded["models"])
+        self.assertEqual(loaded["models"]["gpt-4o-mini"]["input_per_1m"], 0.99)
+
+        # Telemetry cache_hit_rate_pct, success_rate_pct, avg_duration_sec
+        append_usage_record(
+            {
+                "timestamp": "2026-12-19T10:00:00+08:00",
+                "status": "ok",
+                "duration_sec": 4.0,
+                "usage": {"input_tokens": 200, "cache_read_tokens": 800, "output_tokens": 100},
+            }
+        )
+        append_usage_record(
+            {
+                "timestamp": "2026-12-19T10:05:00+08:00",
+                "status": "error",
+                "duration_sec": 2.0,
+                "usage": {"input_tokens": 200, "cache_read_tokens": 0, "output_tokens": 50},
+            }
+        )
+        summary = summarize_usage(load_usage_records(), today="2026-12-19")
+        today_b = summary["today"]
+        self.assertEqual(today_b["cache_hit_rate_pct"], 66.7)
+        self.assertEqual(today_b["success_rate_pct"], 50.0)
+        self.assertEqual(today_b["avg_duration_sec"], 3.0)
+
+    def test_gc_command_and_log_dir_auto_gitignore(self) -> None:
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        rc, res = self.run_cli(
+            ["run", "--workdir", str(self.workdir), "--task-name", "fresh-task", "--task", "生成日志"]
+        )
+        self.assertEqual(rc, 0)
+        log_dir = self.workdir / ".zero-g-logs"
+        self.assertTrue((log_dir / ".gitignore").is_file())
+        self.assertEqual((log_dir / ".gitignore").read_text(encoding="utf-8").strip(), "*")
+
+        # Create aged log, aged session JSON, and aged state entry
+        old_ts = 946684800  # 2000-01-01
+        old_log = log_dir / "dsh_20000101_000000_000001_1.jsonl"
+        old_log.write_text('{"type":"delegate_meta"}\n', encoding="utf-8")
+        os.utime(old_log, (old_ts, old_ts))
+
+        sess_dir = log_dir / "sessions"
+        sess_dir.mkdir(exist_ok=True)
+        old_sess = sess_dir / "oa-old.json"
+        old_sess.write_text('{"messages":[]}\n', encoding="utf-8")
+        os.utime(old_sess, (old_ts, old_ts))
+
+        state_file = self.workdir / ".zero-g-state.json"
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        state_data["tasks"]["stale-task"] = {
+            "session_id": "s-old",
+            "role": "coder",
+            "mode": "workspace-write",
+            "turns": 1,
+            "status": "ok",
+            "last_log": str(old_log),
+            "updated_at": "2000-01-01T00:00:00+08:00",
+        }
+        state_file.write_text(json.dumps(state_data), encoding="utf-8")
+        before_usage = self.telemetry_file.read_text(encoding="utf-8")
+
+        rc_dry, res_dry = self.run_cli(["gc", "--workdir", str(self.workdir), "--max-age-days", "7", "--dry-run"])
+        self.assertEqual(rc_dry, 0)
+        self.assertTrue(res_dry["dry_run"])
+        self.assertEqual(res_dry["deleted_files"], 2)
+        self.assertEqual(res_dry["pruned_tasks"], 1)
+        self.assertTrue(old_log.is_file())
+
+        rc_gc, res_gc = self.run_cli(["gc", "--workdir", str(self.workdir), "--max-age-days", "7"])
+        self.assertEqual(rc_gc, 0)
+        self.assertFalse(res_gc["dry_run"])
+        self.assertEqual(res_gc["deleted_files"], 2)
+        self.assertEqual(res_gc["pruned_tasks"], 1)
+        self.assertFalse(old_log.exists())
+        self.assertFalse(old_sess.exists())
+        self.assertTrue(Path(res["log_file"]).is_file())
+        after_tasks = TaskStateStore(state_file).list_tasks()
+        self.assertIn("fresh-task", after_tasks)
+        self.assertNotIn("stale-task", after_tasks)
+        self.assertEqual(self.telemetry_file.read_text(encoding="utf-8"), before_usage)
+
+    def test_acp_persistent_sessions_turn_limits_and_preflight(self) -> None:
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        d1 = AcpDispatcher()
+        init = d1.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertTrue(init["result"]["agentCapabilities"]["loadSession"])
+        self.assertIn("session/load", init["result"]["supportedMethods"])
+        self.assertIn("session/cancel", init["result"]["supportedMethods"])
+        self.assertIn("zero_g/providers", init["result"]["supportedMethods"])
+        self.assertIn("zero_g/preflight", init["result"]["supportedMethods"])
+
+        new_r = d1.handle_request({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(self.workdir)}})
+        sid = new_r["result"]["sessionId"]
+
+        # Fresh dispatcher reloads persisted session from disk
+        d2 = AcpDispatcher()
+        load_r = d2.handle_request({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": sid}})
+        self.assertEqual(load_r["result"]["sessionId"], sid)
+
+        prov_r = d2.handle_request({"jsonrpc": "2.0", "id": 4, "method": "zero_g/providers", "params": {}})
+        self.assertEqual(prov_r["result"]["active_provider"], "deepseek-harness")
+        self.assertIn("fallback_provider", prov_r["result"])
+
+        pre_r = d2.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "zero_g/preflight",
+                "params": {"sessionId": sid, "role": "researcher", "prompt": "预检内容"},
+            }
+        )
+        self.assertTrue(pre_r["result"]["dry_run"])
+        self.assertTrue(pre_r["result"]["ready"])
+        self.assertGreater(pre_r["result"]["estimated_prompt_tokens"], 0)
+
+        cancel_r = d2.handle_request({"jsonrpc": "2.0", "id": 6, "method": "session/cancel", "params": {"sessionId": sid}})
+        self.assertTrue(cancel_r["result"]["cancelled"])
+
+        # ACP enforces max_turns_per_task identically to CLI
+        save_policy({**load_policy(), "max_turns_per_task": 1})
+        p1 = d2.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/prompt",
+                "params": {"sessionId": sid, "role": "researcher", "log_dir": str(self.root / "acp_t_logs"), "prompt": "第一轮"},
+            }
+        )
+        self.assertEqual(p1["result"]["stopReason"], "end_turn")
+        p2 = d2.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "session/prompt",
+                "params": {"sessionId": sid, "role": "researcher", "log_dir": str(self.root / "acp_t_logs"), "prompt": "第二轮应被拦截"},
+            }
+        )
+        self.assertEqual(p2["result"]["stopReason"], "refusal")
+        self.assertEqual(p2["result"]["error"], "POLICY_MAX_TURNS_EXCEEDED")
+
+    def test_debug_log_extra_key_redaction_and_runner_cache_write_tokens(self) -> None:
+        sanitized = sanitize_debug_data(
+            {
+                "note": "anthropic sk-ant-api03-abcdefghijkl groq gsk_1234567890abcdef xai xai-1234567890abcdef",
+                "effective_tokens": 55,
+            }
+        )
+        self.assertEqual(sanitized["effective_tokens"], 55)
+        self.assertNotIn("sk-ant-api03-abcdefghijkl", sanitized["note"])
+        self.assertNotIn("gsk_1234567890abcdef", sanitized["note"])
+        self.assertNotIn("xai-1234567890abcdef", sanitized["note"])
+        self.assertEqual(sanitized["note"].count("***REDACTED***"), 3)
+
+        ndjson = "\n".join(
+            [
+                json.dumps({"type": "session", "sessionId": "sid-cw-1"}),
+                json.dumps(
+                    {
+                        "type": "status",
+                        "phase": "step_end",
+                        "usage": {
+                            "inputTokens": 100,
+                            "outputTokens": 50,
+                            "cacheReadTokens": 200,
+                            "cacheWriteTokens": 75,
+                            "totalTokens": 425,
+                        },
+                    }
+                ),
+            ]
+        )
+        parsed = parse_ndjson_events(ndjson)
+        self.assertEqual(parsed["usage"]["cache_write_tokens"], 75)
+        self.assertEqual(parsed["usage"]["effective_tokens"], 150)
+
+    def test_openai_compat_agentic_tool_loop_and_sandbox_boundaries(self) -> None:
+        ws = self.root / "agent_ws"
+        ws.mkdir()
+        (ws / "hello.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        (ws / ".env").write_text("DEEPSEEK_API_KEY=sk-never-read-this\n", encoding="utf-8")
+
+        # Direct sandbox checks: .env blocked, .. traversal blocked, read-only write blocked
+        ro_ctx = SandboxContext(ws, mode="read-only")
+        self.assertIn("禁止访问敏感密钥文件", execute_sandbox_tool(ro_ctx, "read_file", {"path": ".env"}))
+        self.assertIn("路径越界", execute_sandbox_tool(ro_ctx, "read_file", {"path": "../policy.json"}))
+        self.assertIn("read-only", execute_sandbox_tool(ro_ctx, "write_file", {"path": "x.txt", "content": "no"}))
+        self.assertIn("read-only", execute_sandbox_tool(ro_ctx, "run_command", {"command": "echo hi"}))
+
+        requests_seen: list[dict] = []
+
+        class _ToolLoopHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                requests_seen.append(body)
+                step = len(requests_seen)
+                if step == 1:
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "tc-1", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}},
+                            {"id": "tc-2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"hello.txt"}'}},
+                            {"id": "tc-3", "type": "function", "function": {"name": "grep_search", "arguments": '{"pattern":"beta"}'}},
+                            {"id": "tc-4", "type": "function", "function": {"name": "write_file", "arguments": '{"path":"out.txt","content":"old val"}'}},
+                        ],
+                    }
+                elif step == 2:
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "tc-5", "type": "function", "function": {"name": "replace_in_file", "arguments": '{"path":"out.txt","target":"old val","replacement":"new val"}'}},
+                        ],
+                    }
+                else:
+                    msg = {"role": "assistant", "content": "已完成文件读取与修改"}
+                payload = {
+                    "id": f"chatcmpl-tool-{step}",
+                    "choices": [{"message": msg}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125},
+                }
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, format, *args):  # noqa: A002, D401
+                return
+
+        class _NoTools400Handler(http.server.BaseHTTPRequestHandler):
+            calls = 0
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                type(self).calls += 1
+                if "tools" in body:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"tools not supported"}')
+                    return
+                encoded = json.dumps(
+                    {
+                        "id": "chatcmpl-notools",
+                        "choices": [{"message": {"role": "assistant", "content": "纯文本回退成功"}}],
+                        "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, format, *args):  # noqa: A002, D401
+                return
+
+        srv_tools = http.server.HTTPServer(("127.0.0.1", 0), _ToolLoopHandler)
+        t_tools = threading.Thread(target=srv_tools.serve_forever, daemon=True)
+        t_tools.start()
+        srv_notools = http.server.HTTPServer(("127.0.0.1", 0), _NoTools400Handler)
+        t_notools = threading.Thread(target=srv_notools.serve_forever, daemon=True)
+        t_notools.start()
+        try:
+            upsert_provider(
+                "tool-oai",
+                {
+                    "label": "Tool OAI",
+                    "adapter": "openai_compat",
+                    "model": "gpt-4o-mini",
+                    "base_url": f"http://127.0.0.1:{srv_tools.server_address[1]}/v1",
+                    "api_key_env": "",
+                },
+            )
+            rc, res = self.run_cli(
+                ["run", "--provider", "tool-oai", "--workdir", str(ws), "--role", "coder", "--task", "读取并修改 out.txt"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(res["steps"], 3)
+            self.assertEqual(res["usage"]["input_tokens"], 300)
+            self.assertEqual(res["usage"]["output_tokens"], 75)
+            self.assertEqual((ws / "out.txt").read_text(encoding="utf-8"), "new val")
+            self.assertIn("已完成文件读取与修改", res["final_message"])
+
+            # Check tool_messages sent in step 2 contain grep & read outputs
+            tool_msgs_s2 = [m for m in requests_seen[1]["messages"] if m.get("role") == "tool"]
+            self.assertEqual(len(tool_msgs_s2), 4)
+            self.assertIn("hello.txt", tool_msgs_s2[0]["content"])
+            self.assertIn("beta", tool_msgs_s2[1]["content"])
+            self.assertIn("hello.txt:2: beta", tool_msgs_s2[2]["content"])
+
+            # Auto-fallback when endpoint returns HTTP 400 on tools
+            upsert_provider(
+                "notools-oai",
+                {
+                    "label": "NoTools OAI",
+                    "adapter": "openai_compat",
+                    "model": "gpt-4o-mini",
+                    "base_url": f"http://127.0.0.1:{srv_notools.server_address[1]}/v1",
+                    "api_key_env": "",
+                },
+            )
+            rc_fb, res_fb = self.run_cli(
+                ["run", "--provider", "notools-oai", "--workdir", str(ws), "--task", "测试无工具回退"]
+            )
+            self.assertEqual(rc_fb, 0)
+            self.assertIn("纯文本回退成功", res_fb["final_message"])
+            self.assertEqual(_NoTools400Handler.calls, 2)
+        finally:
+            srv_tools.shutdown()
+            srv_tools.server_close()
+            srv_notools.shutdown()
+            srv_notools.server_close()
+
+    def test_role_provider_routing_and_cli_ops_commands(self) -> None:
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        upsert_provider("ollama", {"source": "preset", "vendor": "ollama", "model": "qwen2.5-coder:14b"})
+
+        # CLI providers management: activate, fallback, bind-role
+        rc_p, res_p = self.run_cli(
+            [
+                "providers",
+                "--activate",
+                "deepseek-harness",
+                "--set-fallback",
+                "ollama",
+                "--bind-role",
+                "researcher=ollama",
+            ]
+        )
+        self.assertEqual(rc_p, 0)
+        self.assertEqual(res_p["active_provider"], "deepseek-harness")
+        self.assertEqual(res_p["fallback_provider"], "ollama")
+        self.assertEqual(res_p["role_providers"]["researcher"], "ollama")
+
+        # Role resolution routes researcher -> ollama, coder -> deepseek-harness
+        self.assertEqual(get_provider(role="researcher")[0], "ollama")
+        self.assertEqual(get_provider(role="coder")[0], "deepseek-harness")
+
+        rc_dry_res, res_dry_res = self.run_cli(
+            ["run", "--workdir", str(self.workdir), "--role", "researcher", "--task", "调研", "--dry-run"]
+        )
+        self.assertEqual(rc_dry_res, 0)
+        self.assertEqual(res_dry_res["provider_id"], "ollama")
+        self.assertTrue(res_dry_res["is_local_free"])
+
+        rc_dry_cod, res_dry_cod = self.run_cli(
+            ["run", "--workdir", str(self.workdir), "--role", "coder", "--task", "编码", "--dry-run"]
+        )
+        self.assertEqual(rc_dry_cod, 0)
+        self.assertEqual(res_dry_cod["provider_id"], "deepseek-harness")
+
+        # CLI policy subcommand
+        rc_pol, res_pol = self.run_cli(
+            ["policy", "--preset", "conservative", "--limit-mode", "tokens", "--daily-tokens", "500000"]
+        )
+        self.assertEqual(rc_pol, 0)
+        self.assertEqual(res_pol["policy"]["daily_limit_mode"], "tokens")
+        self.assertEqual(res_pol["policy"]["daily_token_limit"], 500000)
+
+        # CLI pricing --set-model
+        rc_pr, res_pr = self.run_cli(
+            ["pricing", "--set-model", "my-priv-model", "--input-price", "0.5", "--output-price", "2.0", "--currency", "USD"]
+        )
+        self.assertEqual(rc_pr, 0)
+        self.assertEqual(res_pr["models"]["my-priv-model"]["input_per_1m"], 0.5)
+        self.assertEqual(res_pr["models"]["my-priv-model"]["output_per_1m"], 2.0)
+
+        # MCP app_set_role_provider & app_upsert_provider(model_price=...) & app_open_run_log security gate
+        r_rp = app_set_role_provider("tester", "ollama")
+        self.assertFalse(r_rp.isError)
+        self.assertEqual(r_rp.structuredContent["role_providers"]["tester"], "ollama")
+
+        r_up = app_upsert_provider(
+            "priv-api",
+            {
+                "source": "custom",
+                "label": "Priv",
+                "adapter": "openai_compat",
+                "model": "priv-v1",
+                "base_url": "https://example.com/v1",
+            },
+            model_price={"currency": "USD", "input_per_1m": 0.4, "cache_read_per_1m": 0.04, "output_per_1m": 1.6},
+        )
+        self.assertFalse(r_up.isError)
+        self.assertEqual(load_pricing()["models"]["priv-v1"]["output_per_1m"], 1.6)
+
+        # Unregistered arbitrary file must be refused by app_open_run_log
+        r_bad_log = app_open_run_log(str(self.env_file))
+        self.assertTrue(r_bad_log.isError)
+
+        # Deleting a role-bound provider cleans up role_providers automatically
+        set_role_provider("tester", "priv-api")
+        delete_provider("priv-api")
+        self.assertNotIn("tester", load_providers().get("role_providers", {}))
+
+    def test_telemetry_incremental_cache_and_batch_cost_breaker(self) -> None:
+        # 1) Incremental cache hit, append, and overwrite correctness
+        append_usage_record(
+            {
+                "timestamp": "2026-12-19T12:00:00+08:00",
+                "model": "deepseek-flash",
+                "status": "ok",
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+            }
+        )
+        first = load_usage_records()
+        self.assertEqual(len(first), 1)
+        # Mutating returned copy must not corrupt cache
+        first[0]["usage"]["input_tokens"] = 999999
+        second = load_usage_records()
+        self.assertEqual(second[0]["usage"]["input_tokens"], 100)
+
+        append_usage_record(
+            {
+                "timestamp": "2026-12-19T12:01:00+08:00",
+                "model": "deepseek-chat",
+                "status": "ok",
+                "usage": {"input_tokens": 200, "output_tokens": 80},
+            }
+        )
+        third = load_usage_records()
+        self.assertEqual(len(third), 2)
+        self.assertEqual(third[1]["model"], "deepseek-chat")
+
+        # Overwrite entire file with a single different record
+        self.telemetry_file.write_text(
+            json.dumps(
+                {
+                    "timestamp": "2026-12-19T12:05:00+08:00",
+                    "model": "o4-mini",
+                    "status": "ok",
+                    "usage": {"input_tokens": 50, "output_tokens": 25},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        fourth = load_usage_records()
+        self.assertEqual(len(fourth), 1)
+        self.assertEqual(fourth[0]["model"], "o4-mini")
+
+        # 2) Live batch cost breaker stops queued tasks once cumulative cost crosses daily_cost_limit_cny
+        self.telemetry_file.unlink(missing_ok=True)
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        # Each mock_dsh ok run: 1000 in + 2000 out + 5000 cache_read on deepseek-flash (~0.0183 CNY)
+        save_policy({**load_policy(), "daily_limit_mode": "cost", "daily_cost_limit_cny": 0.01, "daily_call_limit": 100})
+        ro_dir = self.root / "cost_break_ro"
+        ro_dir.mkdir()
+        spec = self.root / "cost_break.json"
+        spec.write_text(
+            json.dumps(
+                [
+                    {"task_name": "c1", "role": "researcher", "mode": "read-only", "workdir": str(ro_dir), "task": "1"},
+                    {"task_name": "c2", "role": "researcher", "mode": "read-only", "workdir": str(ro_dir), "task": "2"},
+                    {"task_name": "c3", "role": "researcher", "mode": "read-only", "workdir": str(ro_dir), "task": "3"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        rc_cb, res_cb = self.run_cli(["batch", "--spec", str(spec), "--max-workers", "1"])
+        self.assertEqual(rc_cb, 1)
+        self.assertEqual(res_cb["succeeded"], 1)
+        self.assertEqual(res_cb["skipped"], 2)
+        self.assertTrue(res_cb["aborted_early"])
+        self.assertIn("daily_cost_limit_cny", json.dumps(res_cb["results"][1]))
+
+    def test_i18n_three_locales_key_and_placeholder_parity(self) -> None:
+        import re
+
+        locales_dir = PLUGIN_ROOT / "ui" / "src" / "i18n"
+        data = {
+            name: json.loads((locales_dir / f"{name}.json").read_text(encoding="utf-8"))
+            for name in ("zh-CN", "zh-TW", "en-US")
+        }
+        base_keys = set(data["zh-CN"].keys())
+        self.assertEqual(set(data["zh-TW"].keys()), base_keys)
+        self.assertEqual(set(data["en-US"].keys()), base_keys)
+
+        ph_re = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+        for key in base_keys:
+            base_val = data["zh-CN"][key]
+            if isinstance(base_val, str):
+                base_ph = set(ph_re.findall(base_val))
+                for lang in ("zh-TW", "en-US"):
+                    other_val = data[lang][key]
+                    self.assertIsInstance(other_val, str, f"{lang}.{key} type mismatch")
+                    self.assertEqual(set(ph_re.findall(other_val)), base_ph, f"{lang}.{key} placeholder mismatch")
+
+        self.assertEqual(__version__, "3.4.0")
+        html = dashboard_html()
+        self.assertIn("3.4.0", html)
+        self.assertIn("roleRoutingBar", html)
+        self.assertIn("priceInputPer1M", html)
+
+    def test_package_plugin_release_bundle_excludes_secrets(self) -> None:
+        import zipfile
+        from scripts.package_plugin import build_plugin_bundle
+
+        out_zip = self.root / "zero-g-offload-v3.4.0-plugin.zip"
+        summary = build_plugin_bundle(output_path=out_zip, version="3.4.0")
+        self.assertEqual(summary["status"], "ok")
+        self.assertTrue(out_zip.is_file())
+        self.assertGreater(summary["size_bytes"], 50_000)
+
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            names = set(zf.namelist())
+        self.assertIn("zero-g-offload/plugin.json", names)
+        self.assertIn("zero-g-offload/CHANGELOG.md", names)
+        self.assertIn("zero-g-offload/ui/dist/dashboard.html", names)
+        self.assertNotIn("zero-g-offload/.env", names)
+        self.assertFalse(any("/data/" in n or "/node_modules/" in n or "/tests/" in n for n in names))
 
 
 if __name__ == "__main__":

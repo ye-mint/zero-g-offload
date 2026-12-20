@@ -52,8 +52,14 @@ python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_of
   --workdir "<workdir>" --task-name "<task-name>" --log-dir "<conv_logs_dir>" `
   --task "<incremental instruction>" --output-file "<resume_result.json>"
 
-# Dry-run preflight, parallel batch runner, and historical JSONL telemetry import
-python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" run --workdir "<workdir>" --role researcher --task "Check readiness" --dry-run
+# Dry-run preflight, parallel batch runner, failover, historical import, and aged log cleanup
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" run --workdir "<workdir>" --role researcher --task "Check readiness" --dry-run --fallback-provider ollama
 python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" batch --spec "<batch.json>" --max-workers 3 --progress
 python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" import-logs --logs-dir "<conv_logs_dir>"
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" gc --workdir "<workdir>" --max-age-days 30 --dry-run
+
+# Headless CLI management for routing, policy, and custom model pricing
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" providers --activate "<id>" --set-fallback "<fallback_id>" --bind-role "researcher=ollama"
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" policy --preset balanced --limit-mode cost --daily-cost 50
+python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" pricing --set-model "<model>" --input-price 0.5 --output-price 2.0 --currency USD
 ```

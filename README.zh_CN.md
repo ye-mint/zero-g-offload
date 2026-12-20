@@ -5,8 +5,10 @@
 **替你的主代理卸载繁重编码负担。**  
 Zero-G Offload 是一款由规则与策略驱动的子代理卸载引擎、上下文负载控制器、双币种成本核算工具与交互式 MCP App 控制面板，兼容 **Antigravity**、**Claude Code**、**OpenAI Codex**、**Zed / JetBrains（ACP）**、**DeepSeek Harness**、**WorkBuddy** 与本地 CLI 工作流。
 
+[![Release](https://img.shields.io/badge/Release-v3.4.0-6366f1)](https://github.com/ye-mint/zero-g-offload/releases)
 [![Protocols](https://img.shields.io/badge/Protocols-MCP%20%7C%20ACP%20%7C%20CLI-3b82f6)](#多生态协议兼容)
 [![UI Languages](https://img.shields.io/badge/i18n-zh--CN%20%7C%20zh--TW%20%7C%20en--US-10b981)](#交互式控制面板)
+[![Changelog](https://img.shields.io/badge/文档-更新日志-0ea5e9)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](LICENSE)
 
 <p align="center">
@@ -47,9 +49,12 @@ Zero-G Offload 采用**主代理自主判断 + 策略硬熔断**的协同路由�
 
 在仓库根目录依次执行以下 3 步即可跑通闭环：
 
-### 1. 一键安装（Windows / macOS / Linux 或交给 AI 自动安装）
+### 1. 一键安装（发行版压缩包 / 脚本 / AI 自动安装）
 
-**Windows（PowerShell）：**
+**方式 A —— 下载预构建插件压缩包（无需 Git 与 Node.js）：**
+前往 [**GitHub Releases**](https://github.com/ye-mint/zero-g-offload/releases/latest) 下载 `zero-g-offload-v3.4.0-plugin.zip`，将其中的 `zero-g-offload/` 解压至 `%USERPROFILE%\.gemini\config\plugins\`（Windows）或 `~/.gemini/config/plugins/`（macOS / Linux），随后运行一次目录内的 `install.ps1` 或 `install.sh` 即可自动校验 Python `mcp` 依赖并生成 `.env`。
+
+**方式 B —— Windows（PowerShell 克隆安装）：**
 ```powershell
 git clone https://github.com/ye-mint/zero-g-offload.git
 cd zero-g-offload
@@ -87,13 +92,22 @@ python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summa
 # 3) 查看累计 Token 消耗与双币种费用统计
 python scripts/zero_g_offload.py usage
 
-# 4) 零消耗预检（--dry-run）、并发批处理与历史 JSONL 日志导入
+# 4) 零消耗预检（--dry-run）、并发批处理、日志导入与过期日志清理（gc）
 python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summarize repo" --dry-run
-python scripts/zero_g_offload.py batch --spec batch.json --max-workers 3 --progress
+python scripts/zero_g_offload.py batch --spec batch.json --max-workers 3 --progress --fallback-provider ollama
 python scripts/zero_g_offload.py import-logs --logs-dir .zero-g-logs
+python scripts/zero_g_offload.py gc --workdir . --max-age-days 30 --dry-run
 ```
 
-在支持 MCP App 的宿主（如 Antigravity）中调用 `open_dashboard` 或从插件栏打开 **Zero-G Offload**，即可进入图形控制面板；也可直接调用轻量 MCP 工具 `get_offload_status` 与 `get_usage_summary` 获取精简状态与统计摘要。
+在支持 MCP App 的宿主（如 Antigravity）中调用 `open_dashboard` 或从插件栏打开 **Zero-G Offload**，即可进入图形控制面板；也可直接调用轻量 MCP 工具 `get_offload_status` 与 `get_usage_summary` 获取精简状态与统计摘要。OpenAI 兼容接口（含 Ollama）现已内置**带缓存友好 `system` 提示词的有状态多轮会话**（`run` + `resume`）及**受沙箱权限约束的工具循环**（`read-only` 开放 `list_dir`/`read_file`/`grep_search`；可写模式另开放 `write_file`/`replace_in_file`/`run_command`，不支持工具调用的端点自动回退纯对话），并支持非续接自动故障转移（`fallback_provider`）与**按角色独立路由**（`role_providers` / `providers --bind-role`）。
+
+无图形面板的纯 CLI / SSH 环境也可直接管理路由、策略与模型单价：
+
+```powershell
+python scripts/zero_g_offload.py providers --activate deepseek-harness --set-fallback ollama --bind-role researcher=ollama
+python scripts/zero_g_offload.py policy --preset balanced --limit-mode cost --daily-cost 50
+python scripts/zero_g_offload.py pricing --set-model my-custom-model --input-price 0.5 --output-price 2.0 --currency USD
+```
 
 ---
 
@@ -150,7 +164,7 @@ flowchart LR
 | **Antigravity** | 内置 MCP 插件（`mcp_config.json`） | 安装至 `$env:USERPROFILE/.gemini/config/plugins/zero-g-offload` 后自动挂载为 `zero-g-offload_monitor` |
 | **Claude Code** | MCP（`stdio`） | 将 `mcp_server/server.py` 配置填入 `.mcp.json` 或 `~/.claude.json` |
 | **OpenAI Codex** | MCP（`stdio`） | 将 `[mcp_servers.zero_g_offload]` 写入 `~/.codex/config.toml` |
-| **Zed / JetBrains / ACP 宿主** | ACP（`JSON-RPC 2.0 stdio`） | 将 `agent_servers` 指向 `acp_server/server.py` |
+| **Zed / JetBrains / ACP 宿主** | ACP（`JSON-RPC 2.0 stdio`） | 将 `agent_servers` 指向 `acp_server/server.py`（支持 `session/load`、`session/cancel`、`zero_g/providers`、`zero_g/preflight`） |
 | **DeepSeek Harness / WorkBuddy / 脚本** | 统一 CLI（`JSON stdout`） | 直接调用 `python scripts/zero_g_offload.py ...` |
 
 随时生成各客户端可直接粘贴的配置片段：

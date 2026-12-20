@@ -22,7 +22,7 @@
 
 1. **分片粒度与并发派发**：禁止把数十个文件的大工程塞进单次长子代理调用。大型迁移/重构应按模块分片（**建议每单聚焦 3–5 个核心文件 / ≤ 15 步**）；互不冲突的只读调研或独立模块可通过 `batch --spec <batch.json> --max-workers N` 并发启动多个子代理（默认拦截同目录并发写入碰撞），派发前可加 `--dry-run` 预检。
 2. 首次派发优先编写精简任务构想书（`--task-file`）并绑定 `--task-name`，后续返工或扩展一律使用 `resume --task-name` 续接。对超长输出务必使用 `--save-message-to <path.md>` 与 `--output-file <res.json>`（UTF-8 原生直写，避免 PowerShell `>` 生成 UTF-16 或正文被截断）；需要监控进度时可加 `--progress`。
-3. 默认使用 `providers.json` 中当前激活的供应商（默认 `deepseek-harness`），也可按任务需要通过 `--provider` 指定其他模型 API 或外部 Agent CLI（Ollama 本地推理自动按零费用计价）。
+3. 默认使用 `providers.json` 中当前激活的供应商（或已配置的按角色路由 `role_providers`，默认 `deepseek-harness`），也可按任务需要通过 `--provider` 指定其他模型 API（含内置沙箱工具循环的 OpenAI 兼容 API / Ollama）或外部 Agent CLI。首次派发支持 `--fallback-provider`（或配置 `fallback_provider`）在主服务不可用/限流时自动故障转移。
 4. 默认保持 `workspace-write`（调研用 `researcher` 的 `read-only`——plugin 已强制隔离只读目录，不会在只读源仓写入 `.zero-g-state.json`）；若在 `Z:\` 等挂载盘遇到 `SetNamedSecurityInfoW` Windows ACL 阻断导致无法运行自测命令，再显式传入 `--mode danger-full-access`（仅当 `allowed_modes` 允许时）。
 5. 子代理返回后，**主代理必须亲自运行核心测试或关键命令进行最终验收**，不得仅凭子代理汇报结案。
 6. **分级熔断与接管铁律**：一旦 CLI / ACP 返回 `primary_agent_tip` 或触发报错，**严禁对原超限任务死循环重试或空转等待**，应按 `recovery_scope` 区分处理：

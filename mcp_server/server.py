@@ -23,6 +23,7 @@ from zero_g_offload.config import (  # noqa: E402
     apply_policy_preset,
     load_env_vars,
     load_policy,
+    load_roles,
     load_settings,
     resolve_debug_log_file,
     resolve_settings_file,
@@ -44,8 +45,11 @@ from zero_g_offload.providers import (  # noqa: E402
     get_provider,
     list_providers_with_status,
     list_vendor_presets,
+    load_providers,
     set_active_provider,
     set_env_secret,
+    set_fallback_provider,
+    set_role_provider,
     upsert_provider,
 )
 from zero_g_offload.telemetry import load_usage_records, summarize_usage  # noqa: E402
@@ -89,6 +93,9 @@ def assemble_dashboard_state(
     )
     doctor_report, _code = build_doctor_report(live=live_doctor)
     active_provider, providers = list_providers_with_status(env)
+    providers_raw = load_providers()
+    fallback_provider = str(providers_raw.get("fallback_provider") or "")
+    role_providers = dict(providers_raw.get("role_providers") or {})
     return {
         "debug_enabled": show_details,
         "settings": settings,
@@ -98,9 +105,12 @@ def assemble_dashboard_state(
         "debug_log_uri": debug_log_path.as_uri(),
         "policy": policy,
         "presets": POLICY_PRESETS,
+        "roles": load_roles(),
         "usage": usage,
         "pricing": pricing,
         "active_provider": active_provider,
+        "fallback_provider": fallback_provider,
+        "role_providers": role_providers,
         "providers": providers,
         "vendor_presets": list_vendor_presets(),
         "adapters": list_adapter_types(),
@@ -131,6 +141,8 @@ _SUMMARY_PREFIXES: dict[str, dict[str, str]] = {
         "Preset applied": "已切换为「{preset}」策略",
         "Policy updated": "策略已保存并生效",
         "Provider switched": "已切换激活模型",
+        "Fallback switched": "已更新备选故障转移模型",
+        "Role routing updated": "已更新角色模型路由",
         "Provider saved": "已保存模型 {provider_id}",
         "Provider deleted": "已删除模型 {provider_id}",
         "Pricing updated": "计价配置已更新",
@@ -144,6 +156,8 @@ _SUMMARY_PREFIXES: dict[str, dict[str, str]] = {
         "Preset applied": "已切換為「{preset}」策略",
         "Policy updated": "策略已儲存並生效",
         "Provider switched": "已切換啟用模型",
+        "Fallback switched": "已更新備援故障轉移模型",
+        "Role routing updated": "已更新角色模型路由",
         "Provider saved": "已儲存模型 {provider_id}",
         "Provider deleted": "已刪除模型 {provider_id}",
         "Pricing updated": "計價設定已更新",
@@ -157,6 +171,8 @@ _SUMMARY_PREFIXES: dict[str, dict[str, str]] = {
         "Preset applied": "Switched to {preset} preset",
         "Policy updated": "Policy updated",
         "Provider switched": "Provider switched",
+        "Fallback switched": "Fallback provider updated",
+        "Role routing updated": "Role provider routing updated",
         "Provider saved": "Saved provider {provider_id}",
         "Provider deleted": "Deleted provider {provider_id}",
         "Pricing updated": "Pricing updated",
@@ -236,7 +252,11 @@ def open_dashboard() -> CallToolResult:
     title="Check Zero-G Offload Status",
     description="Return a compact preflight snapshot of readiness, active provider/model, policy thresholds, today's usage, and remaining quota without launching any subagent.",
 )
-def get_offload_status(mode: str | None = None, provider: str | None = None) -> CallToolResult:
+def get_offload_status(
+    mode: str | None = None,
+    provider: str | None = None,
+    role: str | None = None,
+) -> CallToolResult:
     """LLM-visible compact preflight tool for checking offload readiness and quota."""
     report, _code = build_doctor_report(live=False)
     policy = report["policy"]
@@ -250,10 +270,13 @@ def get_offload_status(mode: str | None = None, provider: str | None = None) -> 
         "model": report["active_model"],
         "ready": bool(report["provider_health"].get("ready")),
     }
-    if provider and provider.strip() and provider.strip() != report["active_provider"]:
+    if (provider and provider.strip()) or (role and role.strip()):
         try:
             env, _src, _env_path = load_env_vars()
-            pid, pcfg = get_provider(provider.strip())
+            pid, pcfg = get_provider(
+                provider.strip() if (provider and provider.strip()) else None,
+                role=role.strip() if (role and role.strip()) else None,
+            )
             phealth = get_adapter(str(pcfg.get("adapter") or "dsh")).check_health(pcfg, env)
             checked_provider = {
                 "id": pid,
@@ -430,6 +453,39 @@ def app_open_config_file() -> CallToolResult:
 
 
 @mcp.tool(
+    name="app_open_run_log",
+    title="Open Execution Log File",
+    meta=APP_ONLY_META,
+)
+def app_open_run_log(log_file: str) -> CallToolResult:
+    """App-only tool to open a recorded .jsonl execution log after verifying it exists in telemetry."""
+    if not log_file or not str(log_file).strip():
+        return CallToolResult(content=[TextContent(type="text", text="Missing log_file")], isError=True)
+    target = Path(log_file).expanduser().resolve()
+    known_logs: set[str] = set()
+    for rec in load_usage_records():
+        rf = str(rec.get("log_file") or "").strip()
+        if rf:
+            try:
+                known_logs.add(str(Path(rf).expanduser().resolve()))
+            except OSError:
+                continue
+    if str(target) not in known_logs or target.suffix != ".jsonl" or not target.is_file():
+        return CallToolResult(
+            content=[TextContent(type="text", text="Log file is not registered in usage history or does not exist.")],
+            isError=True,
+        )
+    try:
+        _open_path_in_os(target)
+    except OSError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    return CallToolResult(
+        content=[TextContent(type="text", text=str(target))],
+        structuredContent={"log_file": str(target)},
+    )
+
+
+@mcp.tool(
     name="app_open_debug_log",
     title="Open DEBUG Log File",
     meta=APP_ONLY_META,
@@ -511,6 +567,46 @@ def app_set_active_provider(provider_id: str) -> CallToolResult:
 
 
 @mcp.tool(
+    name="app_set_fallback_provider",
+    title="Set Fallback Provider",
+    meta=APP_ONLY_META,
+)
+def app_set_fallback_provider(provider_id: str = "") -> CallToolResult:
+    """App-only tool to configure or clear fallback_provider for automatic non-resume failover."""
+    try:
+        set_fallback_provider(provider_id)
+        debug_log("mcp", "app_set_fallback_provider", {"provider_id": provider_id})
+    except ValueError as exc:
+        debug_log("mcp", "app_set_fallback_provider_error", {"provider_id": provider_id, "error": str(exc)})
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Fallback switched"))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="app_set_role_provider",
+    title="Set Role Provider Routing",
+    meta=APP_ONLY_META,
+)
+def app_set_role_provider(role: str, provider_id: str = "") -> CallToolResult:
+    """App-only tool to bind or clear a role-specific provider override."""
+    try:
+        set_role_provider(role, provider_id)
+        debug_log("mcp", "app_set_role_provider", {"role": role, "provider_id": provider_id})
+    except ValueError as exc:
+        debug_log("mcp", "app_set_role_provider_error", {"role": role, "provider_id": provider_id, "error": str(exc)})
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    state = assemble_dashboard_state()
+    return CallToolResult(
+        content=[TextContent(type="text", text=_summary_text(state, "Role routing updated"))],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
     name="app_upsert_provider",
     title="Save Provider Configuration",
     meta=APP_ONLY_META,
@@ -519,8 +615,9 @@ def app_upsert_provider(
     provider_id: str,
     config: dict[str, Any],
     api_key: str | None = None,
+    model_price: dict[str, Any] | None = None,
 ) -> CallToolResult:
-    """App-only tool to upsert a provider and optionally store its API key in .env."""
+    """App-only tool to upsert a provider, optionally store its API key in .env, and override model pricing."""
     try:
         saved_all = upsert_provider(provider_id, config)
         pid = provider_id.strip().lower()
@@ -528,7 +625,20 @@ def app_upsert_provider(
         key_env = str(saved_entry.get("api_key_env") or "").strip().upper()
         if api_key and api_key.strip() and key_env:
             set_env_secret(key_env, api_key.strip())
-        debug_log("mcp", "app_upsert_provider", {"provider_id": pid, "adapter": saved_entry.get("adapter"), "model": saved_entry.get("model"), "api_key_updated": bool(api_key and api_key.strip())})
+        saved_model = str(saved_entry.get("model") or "").strip()
+        if isinstance(model_price, dict) and saved_model:
+            cur_pricing = load_pricing()
+            existing_entry = dict(cur_pricing.get("models", {}).get(saved_model) or {})
+            price_payload = {
+                "currency": str(model_price.get("currency") or existing_entry.get("currency") or "USD").upper(),
+                "input_per_1m": float(model_price.get("input_per_1m", existing_entry.get("input_per_1m", 0.0))),
+                "cache_read_per_1m": float(model_price.get("cache_read_per_1m", existing_entry.get("cache_read_per_1m", 0.0))),
+                "cache_write_per_1m": float(model_price.get("cache_write_per_1m", existing_entry.get("cache_write_per_1m", 0.0))),
+                "output_per_1m": float(model_price.get("output_per_1m", existing_entry.get("output_per_1m", 0.0))),
+            }
+            cur_pricing.setdefault("models", {})[saved_model] = price_payload
+            save_pricing(cur_pricing)
+        debug_log("mcp", "app_upsert_provider", {"provider_id": pid, "adapter": saved_entry.get("adapter"), "model": saved_model, "api_key_updated": bool(api_key and api_key.strip()), "price_updated": bool(isinstance(model_price, dict) and saved_model)})
     except ValueError as exc:
         debug_log("mcp", "app_upsert_provider_error", {"provider_id": provider_id, "error": str(exc)})
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)

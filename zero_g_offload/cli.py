@@ -6,34 +6,44 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
 import platform
 import signal
 import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .adapters import ExecutionRequest, build_primary_agent_tip, get_adapter, get_recovery_scope
 from .config import (
     FRAMEWORK_ROOT,
+    apply_policy_preset,
     get_env_key_source,
     load_defaults,
     load_env_vars,
     load_policy,
     load_roles,
     resolve_dsh_binary,
+    save_policy,
 )
 from .debug_log import debug_log
+from .io_utils import atomic_write_text, file_lock
 from .policy_guard import compute_remaining_quota, evaluate_policy_guard
-from .pricing import calculate_cost, load_pricing, sync_online_pricing
+from .pricing import calculate_cost, load_pricing, save_pricing, sync_online_pricing
 from .prompts import build_prompt
 from .providers import (
     build_mcp_client_configs,
+    get_fallback_provider,
     get_provider,
     is_local_free_provider,
     list_providers_with_status,
+    load_providers,
+    set_active_provider,
+    set_fallback_provider,
+    set_role_provider,
 )
 from .state import TaskStateStore
 from .telemetry import (
@@ -45,6 +55,92 @@ from .telemetry import (
 )
 
 _STDERR_LOCK = threading.Lock()
+_FAILOVER_ELIGIBLE_CODES = {
+    "SUBAGENT_UNREACHABLE",
+    "DSH_NOT_FOUND",
+    "CLI_NOT_FOUND",
+    "HTTP_429",
+    "HTTP_500",
+    "HTTP_502",
+    "HTTP_503",
+    "HTTP_504",
+}
+
+
+def try_failover_execute(
+    *,
+    exec_result: Any,
+    req: ExecutionRequest,
+    provider_id: str,
+    provider_cfg: dict[str, Any],
+    env: dict[str, str],
+    is_resume: bool,
+    explicit_model: str | None,
+    fallback_override: str | None = None,
+    providers_file: str | None = None,
+    cancel_event: threading.Event | None = None,
+    component: str = "cli",
+) -> tuple[Any, str, dict[str, Any], str | None]:
+    """Attempt one non-resume failover to fallback_provider on transient/availability errors."""
+    if is_resume or req.session_id:
+        return exec_result, provider_id, provider_cfg, None
+    if cancel_event is not None and cancel_event.is_set():
+        return exec_result, provider_id, provider_cfg, None
+    if exec_result.status == "ok" or exec_result.error_code not in _FAILOVER_ELIGIBLE_CODES:
+        return exec_result, provider_id, provider_cfg, None
+
+    candidate: tuple[str, dict[str, Any]] | None = None
+    if fallback_override and fallback_override.strip():
+        try:
+            candidate = get_provider(fallback_override.strip(), providers_file=providers_file)
+        except ValueError:
+            candidate = None
+    else:
+        candidate = get_fallback_provider(providers_file=providers_file)
+
+    if candidate is None:
+        return exec_result, provider_id, provider_cfg, None
+    fb_id, fb_cfg = candidate
+    if fb_id == provider_id:
+        return exec_result, provider_id, provider_cfg, None
+
+    try:
+        fb_adapter = get_adapter(str(fb_cfg.get("adapter") or "dsh"))
+        fb_health = fb_adapter.check_health(fb_cfg, env)
+    except Exception:  # noqa: BLE001
+        return exec_result, provider_id, provider_cfg, None
+    if not fb_health.get("ready"):
+        return exec_result, provider_id, provider_cfg, None
+
+    debug_log(
+        component,
+        "provider_failover",
+        {"from": provider_id, "to": fb_id, "reason": exec_result.error_code},
+    )
+    fb_req = ExecutionRequest(
+        workdir=req.workdir,
+        prompt=req.prompt,
+        mode=req.mode,
+        add_dirs=list(req.add_dirs),
+        patch_paths=list(req.patch_paths),
+        session_id=None,
+        log_dir=req.log_dir,
+        timeout=req.timeout,
+        idle_timeout=req.idle_timeout,
+        max_chars=req.max_chars,
+        env_file_path=req.env_file_path,
+        task_name=req.task_name,
+        role=req.role,
+        model_override=None if not explicit_model else str(fb_cfg.get("model") or explicit_model),
+        on_session_id=req.on_session_id,
+        on_progress=req.on_progress,
+        cancel_event=req.cancel_event,
+        raw_task_text=req.raw_task_text,
+        role_cfg=req.role_cfg,
+        raw_prompt=req.raw_prompt,
+    )
+    fb_result = fb_adapter.execute(fb_req, fb_cfg, env)
+    return fb_result, fb_id, fb_cfg, provider_id
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
@@ -132,6 +228,7 @@ def _add_common_exec_args(parser: argparse.ArgumentParser, defaults: dict[str, A
     task_group.add_argument("--task", help="Inline task description text.")
     task_group.add_argument("--task-file", help="Path to a UTF-8 task spec file.")
     parser.add_argument("--provider", help="Provider ID from config/providers.json.")
+    parser.add_argument("--fallback-provider", help="Optional fallback provider ID for non-resume failover.")
     parser.add_argument("--model", help="Override model name for this run.")
     parser.add_argument("--conversation-id", help="Bind usage record to a conversation ID.")
     parser.add_argument(
@@ -283,18 +380,29 @@ def build_doctor_report(
                 prompt="只回复三个字：已就绪",
                 mode="read-only",
                 log_dir=Path(tmp) / "logs",
-                timeout=60,
+                timeout=25,
+                idle_timeout=25,
                 max_chars=200,
                 env_file_path=env_path,
                 task_name="doctor-live",
                 role="researcher",
+                max_output_tokens=32,
+                enable_tools=False,
             )
             live_res = adapter.execute(req, active_cfg, env)
+            live_usage = live_res.usage.to_dict()
+            live_cost = calculate_cost(
+                live_usage,
+                model=str(active_cfg.get("model") or "deepseek-flash"),
+                pricing_cfg=pricing_cfg,
+                is_local_free=is_local_free_provider(active_cfg, active_pid),
+            )
             report["live_check"] = {
                 "status": live_res.status,
                 "session_id": live_res.session_id,
                 "final_message": live_res.final_message,
-                "usage": live_res.usage.to_dict(),
+                "usage": live_usage,
+                "cost": live_cost,
                 "error_code": live_res.error_code,
                 "error_message": live_res.error_message,
             }
@@ -325,12 +433,80 @@ def cmd_roles(_args: argparse.Namespace) -> int:
 
 
 def cmd_providers(args: argparse.Namespace) -> int:
+    try:
+        activate_id = getattr(args, "activate", None)
+        if activate_id:
+            set_active_provider(activate_id, providers_file=args.providers_file)
+
+        fallback_arg = getattr(args, "set_fallback", None)
+        if fallback_arg is not None:
+            fb_val = "" if fallback_arg.strip().lower() in ("none", "clear", "") else fallback_arg.strip()
+            set_fallback_provider(fb_val, providers_file=args.providers_file)
+
+        for binding in getattr(args, "bind_role", None) or []:
+            if "=" not in binding:
+                raise ValueError(f"--bind-role 格式应为 role=provider_id（或 role=none），收到: '{binding}'")
+            r_name, p_id = binding.split("=", 1)
+            set_role_provider(r_name.strip(), p_id.strip(), providers_file=args.providers_file)
+    except ValueError as exc:
+        _emit_json({"status": "error", "error_code": "INVALID_PROVIDER_OP", "error_message": str(exc)})
+        return 2
+
     env, _source, _env_path = load_env_vars(args.env_file)
+    raw_data = load_providers(providers_file=args.providers_file)
     active_pid, items = list_providers_with_status(
         env,
         providers_file=args.providers_file,
     )
-    _emit_json({"status": "ok", "active_provider": active_pid, "providers": items})
+    _emit_json(
+        {
+            "status": "ok",
+            "active_provider": active_pid,
+            "fallback_provider": str(raw_data.get("fallback_provider") or ""),
+            "role_providers": dict(raw_data.get("role_providers") or {}),
+            "providers": items,
+        }
+    )
+    return 0
+
+
+def cmd_policy(args: argparse.Namespace) -> int:
+    try:
+        preset = getattr(args, "preset", None)
+        if preset:
+            policy = apply_policy_preset(preset, policy_file=args.policy_file)
+        else:
+            policy = load_policy(policy_file=args.policy_file)
+
+        mutated = False
+        if getattr(args, "enable", False):
+            policy["enabled"] = True
+            mutated = True
+        elif getattr(args, "disable", False):
+            policy["enabled"] = False
+            mutated = True
+
+        for arg_name, field_name in (
+            ("delegation_mode", "delegation_mode"),
+            ("permission_mode", "permission_mode"),
+            ("limit_mode", "daily_limit_mode"),
+            ("daily_cost", "daily_cost_limit_cny"),
+            ("daily_tokens", "daily_token_limit"),
+            ("daily_calls", "daily_call_limit"),
+            ("max_turns", "max_turns_per_task"),
+        ):
+            val = getattr(args, arg_name, None)
+            if val is not None:
+                policy[field_name] = val
+                mutated = True
+
+        if mutated:
+            policy = save_policy(policy, policy_file=args.policy_file)
+    except ValueError as exc:
+        _emit_json({"status": "error", "error_code": "INVALID_POLICY", "error_message": str(exc)})
+        return 2
+
+    _emit_json({"status": "ok", "policy": policy})
     return 0
 
 
@@ -339,6 +515,24 @@ def cmd_pricing(args: argparse.Namespace) -> int:
         cfg = sync_online_pricing(pricing_file=args.pricing_file)
     else:
         cfg = load_pricing(pricing_file=args.pricing_file)
+
+    set_model = getattr(args, "set_model", None)
+    if set_model:
+        try:
+            existing = dict(cfg.get("models", {}).get(set_model) or {})
+            entry = {
+                "currency": (getattr(args, "currency", None) or existing.get("currency") or "USD").upper(),
+                "input_per_1m": float(args.input_price) if args.input_price is not None else float(existing.get("input_per_1m", 0.0)),
+                "cache_read_per_1m": float(args.cache_read_price) if args.cache_read_price is not None else float(existing.get("cache_read_per_1m", 0.0)),
+                "cache_write_per_1m": float(args.cache_write_price) if args.cache_write_price is not None else float(existing.get("cache_write_per_1m", 0.0)),
+                "output_per_1m": float(args.output_price) if args.output_price is not None else float(existing.get("output_per_1m", 0.0)),
+            }
+            cfg.setdefault("models", {})[set_model.strip()] = entry
+            cfg = save_pricing(cfg, pricing_file=args.pricing_file)
+        except ValueError as exc:
+            _emit_json({"status": "error", "error_code": "INVALID_PRICING", "error_message": str(exc)})
+            return 2
+
     _emit_json({"status": "ok", **cfg})
     return 0
 
@@ -530,6 +724,7 @@ def _run_single_delegation(
     try:
         provider_id, provider_cfg = get_provider(
             args.provider,
+            role=role_name,
             providers_file=args.providers_file,
         )
         adapter = get_adapter(str(provider_cfg.get("adapter") or "dsh"))
@@ -660,9 +855,29 @@ def _run_single_delegation(
         on_session_id=_on_session_id if task_name else None,
         on_progress=_on_progress if getattr(args, "progress", False) else None,
         cancel_event=active_cancel_event,
+        raw_task_text=task_text,
+        role_cfg=dict(role_cfg),
+        raw_prompt=bool(args.raw_prompt),
     )
+    failover_from: str | None = None
     try:
         exec_result = adapter.execute(req, provider_cfg, env)
+        exec_result, provider_id, provider_cfg, failover_from = try_failover_execute(
+            exec_result=exec_result,
+            req=req,
+            provider_id=provider_id,
+            provider_cfg=provider_cfg,
+            env=env,
+            is_resume=is_resume,
+            explicit_model=args.model,
+            fallback_override=getattr(args, "fallback_provider", None),
+            providers_file=args.providers_file,
+            cancel_event=active_cancel_event,
+            component="cli",
+        )
+        if failover_from:
+            model_name = str(provider_cfg.get("model") or model_name)
+            is_local_free = is_local_free_provider(provider_cfg, provider_id)
     finally:
         for sig, handler in prev_handlers.items():
             try:
@@ -694,6 +909,8 @@ def _run_single_delegation(
     result["role"] = role_name
     result["mode"] = mode
     result["cost"] = cost_info
+    if failover_from:
+        result["failover_from"] = failover_from
 
     save_msg_to = getattr(args, "save_message_to", None)
     if save_msg_to:
@@ -722,27 +939,29 @@ def _run_single_delegation(
             args.conversation_id,
             extra_search_dirs=[log_dir],
         )
-        append_usage_record(
-            {
-                "conversation_id": conv_id,
-                "conversation_label": conv_label,
-                "provider_id": provider_id,
-                "model": model_name,
-                "is_local_free": is_local_free,
-                "session_id": result.get("session_id"),
-                "workdir": str(workdir),
-                "task_name": task_name or "ad-hoc",
-                "role": role_name,
-                "mode": mode,
-                "status": result["status"],
-                "steps": int(result.get("steps") or 0),
-                "duration_sec": float(result.get("duration_sec") or 0.0),
-                "usage": result.get("usage") or {},
-                "cost": cost_info,
-                "log_file": result["log_file"],
-            },
-            telemetry_file=args.telemetry_file,
-        )
+        record_payload: dict[str, Any] = {
+            "conversation_id": conv_id,
+            "conversation_label": conv_label,
+            "provider_id": provider_id,
+            "model": model_name,
+            "is_local_free": is_local_free,
+            "session_id": result.get("session_id"),
+            "workdir": str(workdir),
+            "task_name": task_name or "ad-hoc",
+            "role": role_name,
+            "mode": mode,
+            "status": result["status"],
+            "steps": int(result.get("steps") or 0),
+            "duration_sec": float(result.get("duration_sec") or 0.0),
+            "usage": result.get("usage") or {},
+            "cost": cost_info,
+            "log_file": result["log_file"],
+        }
+        if failover_from:
+            record_payload["failover_from"] = failover_from
+        if result.get("error_code"):
+            record_payload["error_code"] = result["error_code"]
+        append_usage_record(record_payload, telemetry_file=args.telemetry_file)
 
     debug_log(
         "cli",
@@ -782,6 +1001,124 @@ def cmd_import_logs(args: argparse.Namespace) -> int:
         return 2
     count = import_from_dsh_logs(logs_dir, telemetry_file=args.telemetry_file)
     _emit_json({"status": "ok", "logs_dir": str(logs_dir), "imported": count})
+    return 0
+
+
+def cmd_gc(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
+    max_age_days = float(args.max_age_days)
+    if max_age_days < 0:
+        _emit_json(
+            {
+                "status": "error",
+                "error_code": "INVALID_ARGUMENT",
+                "error_message": "max-age-days 不能为负数",
+            }
+        )
+        return 2
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    cutoff_ts = time.time() - (max_age_days * 86400.0)
+    workdir = Path(args.workdir).resolve()
+    log_name = str(defaults.get("log_dir_name", ".zero-g-logs"))
+    state_name = str(defaults.get("state_file_name", ".zero-g-state.json"))
+
+    log_dirs: list[Path] = []
+    ro_override = os.environ.get("DSH_READONLY_LOGS_DIR", "").strip()
+    ro_logs_dir = Path(ro_override).expanduser().resolve() if ro_override else (FRAMEWORK_ROOT / "data" / "readonly_logs")
+    for cand in (workdir / log_name, ro_logs_dir):
+        if cand.is_dir():
+            log_dirs.append(cand)
+
+    deleted_files = 0
+    freed_bytes = 0
+    scanned_dirs = [str(d) for d in log_dirs]
+
+    for ldir in log_dirs:
+        candidates = list(ldir.glob("*.jsonl"))
+        sess_dir = ldir / "sessions"
+        if sess_dir.is_dir():
+            candidates.extend(sess_dir.glob("*.json"))
+        for fpath in candidates:
+            if not fpath.is_file():
+                continue
+            try:
+                st = fpath.stat()
+            except OSError:
+                continue
+            if st.st_mtime < cutoff_ts:
+                deleted_files += 1
+                freed_bytes += st.st_size
+                if not dry_run:
+                    try:
+                        fpath.unlink()
+                    except OSError:
+                        pass
+
+    state_candidates = _candidate_state_paths(
+        workdir,
+        defaults,
+        explicit_state_file=getattr(args, "state_file", None),
+        explicit_log_dir=None,
+    )
+    # Also consider readonly_logs state file if present
+    ro_state = ro_logs_dir / state_name
+    if ro_state not in state_candidates:
+        state_candidates.append(ro_state)
+
+    pruned_tasks = 0
+    pruned_state_files = 0
+    seen_states: set[Path] = set()
+    for spath in state_candidates:
+        if spath in seen_states or not spath.is_file():
+            continue
+        seen_states.add(spath)
+        try:
+            with file_lock(spath):
+                raw = json.loads(spath.read_text(encoding="utf-8"))
+                tasks = raw.get("tasks") if isinstance(raw, dict) else None
+                if not isinstance(tasks, dict):
+                    continue
+                keep: dict[str, Any] = {}
+                removed_here = 0
+                for tname, entry in tasks.items():
+                    if not isinstance(entry, dict):
+                        keep[tname] = entry
+                        continue
+                    ts_str = str(entry.get("updated_at") or "").strip()
+                    is_stale = False
+                    if ts_str:
+                        try:
+                            dt_obj = datetime.fromisoformat(ts_str)
+                            if dt_obj.tzinfo is None:
+                                dt_obj = dt_obj.astimezone()
+                            is_stale = dt_obj.timestamp() < cutoff_ts
+                        except ValueError:
+                            is_stale = False
+                    if is_stale:
+                        removed_here += 1
+                    else:
+                        keep[tname] = entry
+                if removed_here > 0:
+                    pruned_tasks += removed_here
+                    pruned_state_files += 1
+                    if not dry_run:
+                        raw["tasks"] = keep
+                        atomic_write_text(spath, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+        except (OSError, json.JSONDecodeError, TimeoutError):
+            continue
+
+    _emit_json(
+        {
+            "status": "ok",
+            "dry_run": dry_run,
+            "max_age_days": max_age_days,
+            "scanned_dirs": scanned_dirs,
+            "deleted_files": deleted_files,
+            "freed_bytes": freed_bytes,
+            "pruned_tasks": pruned_tasks,
+            "pruned_state_files": pruned_state_files,
+        }
+    )
     return 0
 
 
@@ -881,6 +1218,7 @@ def cmd_batch(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
             task=item.get("task"),
             task_file=item.get("task_file"),
             provider=item.get("provider") or args.provider,
+            fallback_provider=item.get("fallback_provider") or getattr(args, "fallback_provider", None),
             model=item.get("model") or args.model,
             conversation_id=item.get("conversation_id") or args.conversation_id,
             mode=item.get("mode"),
@@ -947,6 +1285,8 @@ def cmd_batch(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
     abort_lock = threading.Lock()
     abort_info: dict[str, Any] = {}
     remaining_calls_budget = compute_remaining_quota(policy, today_summary)["remaining_calls"]
+    live_cost_cny = float(today_summary.get("cost_cny") or 0.0)
+    live_eff_tokens = int(today_summary.get("effective_tokens") or 0)
 
     prev_handlers: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
@@ -962,17 +1302,37 @@ def cmd_batch(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
                     pass
 
     def _run_batch_item(ns: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-        nonlocal remaining_calls_budget
+        nonlocal remaining_calls_budget, live_cost_cny, live_eff_tokens
         with abort_lock:
             if session_abort_event.is_set():
                 code_str = str(abort_info.get("error_code") or "SESSION_BREAKER")
-                return 2, {
+                skipped_payload: dict[str, Any] = {
                     "status": "skipped",
                     "error_code": "BATCH_ABORTED_BY_SESSION_BREAKER",
                     "recovery_scope": "session",
                     "task_name": ns.task_name,
                     "error_message": f"批处理因触发会话级熔断 ({code_str}) 而跳过本任务。",
                     "primary_agent_tip": abort_info.get("primary_agent_tip"),
+                }
+                if abort_info.get("limit_type"):
+                    skipped_payload["limit_type"] = abort_info["limit_type"]
+                return 2, skipped_payload
+            live_block = evaluate_policy_guard(
+                policy,
+                {
+                    **today_summary,
+                    "cost_cny": live_cost_cny,
+                    "effective_tokens": live_eff_tokens,
+                    "calls": 0,
+                },
+            )
+            if live_block is not None:
+                abort_info.update(live_block)
+                session_abort_event.set()
+                return 2, {
+                    "status": "skipped",
+                    "task_name": ns.task_name,
+                    **live_block,
                 }
             if remaining_calls_budget is not None:
                 if remaining_calls_budget <= 0:
@@ -1006,13 +1366,23 @@ def cmd_batch(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
             emit_output=False,
             cancel_event=batch_cancel_event,
         )
-        if (
-            payload_item.get("status") != "ok"
-            and payload_item.get("recovery_scope") == "session"
-            and payload_item.get("error_code") != "POLICY_MODE_DENIED"
-        ):
-            with abort_lock:
-                if not session_abort_event.is_set():
+        with abort_lock:
+            item_cost = float((payload_item.get("cost") or {}).get("total_cost_cny") or 0.0)
+            item_usage = payload_item.get("usage") or {}
+            item_eff = int(
+                item_usage.get("effective_tokens")
+                if item_usage.get("effective_tokens") is not None
+                else (int(item_usage.get("input_tokens") or 0) + int(item_usage.get("output_tokens") or 0))
+            )
+            live_cost_cny = round(live_cost_cny + max(0.0, item_cost), 6)
+            live_eff_tokens += max(0, item_eff)
+
+            if not session_abort_event.is_set():
+                if (
+                    payload_item.get("status") != "ok"
+                    and payload_item.get("recovery_scope") == "session"
+                    and payload_item.get("error_code") != "POLICY_MODE_DENIED"
+                ):
                     abort_info.update(
                         {
                             "error_code": payload_item.get("error_code"),
@@ -1022,6 +1392,19 @@ def cmd_batch(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
                         }
                     )
                     session_abort_event.set()
+                else:
+                    post_block = evaluate_policy_guard(
+                        policy,
+                        {
+                            **today_summary,
+                            "cost_cny": live_cost_cny,
+                            "effective_tokens": live_eff_tokens,
+                            "calls": 0,
+                        },
+                    )
+                    if post_block is not None:
+                        abort_info.update(post_block)
+                        session_abort_event.set()
         return rc_item, payload_item
 
     try:
@@ -1121,13 +1504,45 @@ def build_parser(defaults: dict[str, Any]) -> argparse.ArgumentParser:
 
     sub.add_parser("roles", help="List available subagent roles.")
 
-    p_providers = sub.add_parser("providers", help="List configured API & CLI providers.")
+    p_providers = sub.add_parser("providers", help="List or manage configured API & CLI providers.")
     p_providers.add_argument("--env-file", help="Custom .env file path.")
     p_providers.add_argument("--providers-file", help="Custom providers.json file path.")
+    p_providers.add_argument("--activate", help="Switch active_provider to this ID.")
+    p_providers.add_argument("--set-fallback", help="Set fallback_provider ID (or 'none' to clear).")
+    p_providers.add_argument(
+        "--bind-role",
+        action="append",
+        default=[],
+        help="Bind a role to a provider: role=provider_id or role=none (repeatable).",
+    )
 
-    p_pricing = sub.add_parser("pricing", help="Show or sync model token pricing table.")
+    p_policy = sub.add_parser("policy", help="Inspect or update delegation policy & circuit breakers.")
+    p_policy.add_argument("--policy-file", help="Custom policy.json file path.")
+    p_policy.add_argument("--preset", choices=["conservative", "balanced", "aggressive"], help="Apply an intensity preset.")
+    pol_en = p_policy.add_mutually_exclusive_group()
+    pol_en.add_argument("--enable", action="store_true", help="Enable subagent delegation.")
+    pol_en.add_argument("--disable", action="store_true", help="Disable subagent delegation.")
+    p_policy.add_argument("--delegation-mode", choices=["auto", "threshold"], help="Delegation mode.")
+    p_policy.add_argument(
+        "--permission-mode",
+        choices=["follow-primary", "read-only", "workspace-write", "danger-full-access"],
+        help="Sandbox permission profile.",
+    )
+    p_policy.add_argument("--limit-mode", choices=["cost", "tokens"], help="Active daily quota mode.")
+    p_policy.add_argument("--daily-cost", type=float, help="Daily cost cap in CNY (0=unlimited).")
+    p_policy.add_argument("--daily-tokens", type=int, help="Daily effective token cap (0=unlimited).")
+    p_policy.add_argument("--daily-calls", type=int, help="Daily call cap (0=unlimited).")
+    p_policy.add_argument("--max-turns", type=int, help="Max resume turns per task.")
+
+    p_pricing = sub.add_parser("pricing", help="Show, sync, or override model token pricing table.")
     p_pricing.add_argument("--pricing-file", help="Custom pricing.json file path.")
     p_pricing.add_argument("--sync", action="store_true", help="Fetch live USD/CNY rate and online model prices.")
+    p_pricing.add_argument("--set-model", help="Create or update pricing for a specific model key.")
+    p_pricing.add_argument("--input-price", type=float, help="Input price per 1M tokens.")
+    p_pricing.add_argument("--cache-read-price", type=float, help="Cache read price per 1M tokens.")
+    p_pricing.add_argument("--cache-write-price", type=float, help="Cache write price per 1M tokens.")
+    p_pricing.add_argument("--output-price", type=float, help="Output price per 1M tokens.")
+    p_pricing.add_argument("--currency", choices=["USD", "CNY"], help="Pricing currency for --set-model.")
 
     p_usage = sub.add_parser("usage", help="Summarize token usage and costs across 5 dimensions.")
     p_usage.add_argument("--telemetry-file", help="Custom telemetry JSONL file path.")
@@ -1177,6 +1592,7 @@ def build_parser(defaults: dict[str, Any]) -> argparse.ArgumentParser:
         help="Validate policy, quota, modes, and provider health for all batch tasks without executing.",
     )
     p_batch.add_argument("--provider", help="Default provider ID from config/providers.json.")
+    p_batch.add_argument("--fallback-provider", help="Default fallback provider ID for non-resume failover.")
     p_batch.add_argument("--model", help="Default model override.")
     p_batch.add_argument("--conversation-id", help="Default conversation ID for usage records.")
     p_batch.add_argument("--log-dir", help="Default log directory.")
@@ -1189,9 +1605,15 @@ def build_parser(defaults: dict[str, Any]) -> argparse.ArgumentParser:
     p_batch.add_argument("--providers-file", help="Custom providers.json file path.")
     p_batch.add_argument("--pricing-file", help="Custom pricing.json file path.")
 
-    p_import = sub.add_parser("import-logs", help="Import historical dsh_*.jsonl logs into usage telemetry.")
-    p_import.add_argument("--logs-dir", required=True, help="Directory containing dsh_*.jsonl files.")
+    p_import = sub.add_parser("import-logs", help="Import historical *.jsonl logs into usage telemetry.")
+    p_import.add_argument("--logs-dir", required=True, help="Directory containing *.jsonl logs.")
     p_import.add_argument("--telemetry-file", help="Custom telemetry JSONL file path.")
+
+    p_gc = sub.add_parser("gc", help="Prune aged JSONL logs, session transcripts, and stale state entries (never touches usage_history.jsonl).")
+    p_gc.add_argument("--workdir", default=".", help="Working directory whose .zero-g-logs and state file to inspect.")
+    p_gc.add_argument("--state-file", help="Explicit state JSON path to prune.")
+    p_gc.add_argument("--max-age-days", type=float, default=30, help="Delete logs/sessions/tasks older than N days (default: 30).")
+    p_gc.add_argument("--dry-run", action="store_true", help="Report what would be deleted without modifying files.")
 
     return parser
 
@@ -1215,6 +1637,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_roles(args)
     if args.command == "providers":
         return cmd_providers(args)
+    if args.command == "policy":
+        return cmd_policy(args)
     if args.command == "pricing":
         return cmd_pricing(args)
     if args.command == "usage":
@@ -1231,4 +1655,6 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_batch(args, defaults)
     if args.command == "import-logs":
         return cmd_import_logs(args)
+    if args.command == "gc":
+        return cmd_gc(args, defaults)
     return 2

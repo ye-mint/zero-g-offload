@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import load_settings, resolve_debug_log_file
+from .io_utils import file_lock
 
 _BENIGN_TOKEN_KEYS = {
     "total_tokens",
@@ -23,7 +24,7 @@ _BENIGN_TOKEN_KEYS = {
 }
 _SECRET_WORDS = ("key", "secret", "password", "authorization", "token")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE)
-_INLINE_KEY_RE = re.compile(r"\b(?:sk|pk|ghp|gho|AIza)[A-Za-z0-9_\-]{12,}")
+_INLINE_KEY_RE = re.compile(r"\b(?:sk-ant|sk|pk|ghp|gho|gsk|xai|AIza)[A-Za-z0-9_\-]{12,}")
 _MAX_DEBUG_LOG_BYTES = 2 * 1024 * 1024
 
 
@@ -84,9 +85,6 @@ def debug_log(
     try:
         target = resolve_debug_log_file(log_file)
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file() and target.stat().st_size > _MAX_DEBUG_LOG_BYTES:
-            rotated = target.with_name(f"{target.name}.1")
-            os.replace(target, rotated)
         ts = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         payload_str = (
             " " + json.dumps(sanitize_debug_data(data), ensure_ascii=False, separators=(",", ":"))
@@ -94,8 +92,12 @@ def debug_log(
             else ""
         )
         line = f"{ts} [{component}] {event}{payload_str}\n"
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(line)
+        with file_lock(target):
+            if target.is_file() and target.stat().st_size > _MAX_DEBUG_LOG_BYTES:
+                rotated = target.with_name(f"{target.name}.1")
+                os.replace(target, rotated)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(line)
         return True
     except Exception:  # noqa: BLE001
         return False

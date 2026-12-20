@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..io_utils import ensure_log_dir
 from ..runner import run_process_with_idle_timeout, truncate_text
 from .base import (
     ExecutionRequest,
@@ -157,7 +158,7 @@ class _BaseCliAdapter(SubagentAdapter):
         cmd = self._build_args(cmd_bin, request, provider_cfg)
         model_name = str(request.model_override or provider_cfg.get("model") or "")
         log_dir = request.log_dir or (request.workdir / ".zero-g-logs")
-        log_dir.mkdir(parents=True, exist_ok=True)
+        ensure_log_dir(log_dir)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         log_file = log_dir / f"{self.adapter_type}_{stamp}_{os.getpid()}.jsonl"
 

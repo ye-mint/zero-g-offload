@@ -13,6 +13,7 @@ from typing import Any
 
 from .adapters.base import build_primary_agent_tip, get_recovery_scope
 from .config import resolve_dsh_binary
+from .io_utils import ensure_log_dir
 
 
 def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
@@ -172,6 +173,7 @@ def parse_ndjson_events(raw_stdout: str) -> dict[str, Any]:
         "input_tokens": 0,
         "output_tokens": 0,
         "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
         "total_tokens": 0,
     }
 
@@ -200,6 +202,11 @@ def parse_ndjson_events(raw_stdout: str) -> dict[str, Any]:
                     usage["input_tokens"] += int(step_usage.get("inputTokens") or 0)
                     usage["output_tokens"] += int(step_usage.get("outputTokens") or 0)
                     usage["cache_read_tokens"] += int(step_usage.get("cacheReadTokens") or 0)
+                    usage["cache_write_tokens"] += int(
+                        step_usage.get("cacheWriteTokens")
+                        or step_usage.get("cache_creation_input_tokens")
+                        or 0
+                    )
                     usage["total_tokens"] += int(step_usage.get("totalTokens") or 0)
             reason = event.get("reason")
             if isinstance(reason, dict) and reason.get("kind") == "error":
@@ -236,7 +243,7 @@ def write_log_file(
     meta: dict[str, Any],
 ) -> Path:
     """Write invocation metadata, full NDJSON stdout, and stderr to a .jsonl file."""
-    log_dir.mkdir(parents=True, exist_ok=True)
+    ensure_log_dir(log_dir)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     log_path = log_dir / f"dsh_{stamp}_{os.getpid()}.jsonl"
 
@@ -306,7 +313,7 @@ def run_dsh_task(
         cmd.extend(["--add-dir", str(Path(extra_dir).resolve())])
     cmd.append("-")
 
-    resolved_log_dir.mkdir(parents=True, exist_ok=True)
+    ensure_log_dir(resolved_log_dir)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     log_file = resolved_log_dir / f"dsh_{stamp}_{os.getpid()}.jsonl"
 

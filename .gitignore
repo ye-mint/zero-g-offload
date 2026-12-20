@@ -8,6 +8,8 @@
 data/
 .zero-g-state.json
 .zero-g-logs/
+*.lock
+.*.tmp
 
 # Python caches
 __pycache__/
@@ -15,5 +17,6 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Node dependencies (ui/dist/dashboard.html is prebuilt & self-contained)
+# Node dependencies & release build artifacts (ui/dist/dashboard.html stays tracked)
 ui/node_modules/
+/dist/

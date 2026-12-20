@@ -236,7 +236,7 @@ def validate_pricing_config(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_models, dict) or not raw_models:
         raw_models = DEFAULT_MODELS
 
-    models: dict[str, dict[str, Any]] = {}
+    models: dict[str, dict[str, Any]] = json.loads(json.dumps(DEFAULT_MODELS))
     for model_name, price_raw in raw_models.items():
         clean_name = str(model_name).strip()
         if not clean_name:

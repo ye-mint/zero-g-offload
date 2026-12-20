@@ -107,6 +107,11 @@ class ExecutionRequest:
     on_session_id: Any = None
     on_progress: Any = None
     cancel_event: Any = None
+    raw_task_text: str | None = None
+    role_cfg: dict[str, Any] | None = None
+    raw_prompt: bool = False
+    max_output_tokens: int | None = None
+    enable_tools: bool | None = None
 
 
 @dataclass

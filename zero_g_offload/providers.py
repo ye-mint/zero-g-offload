@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import get_adapter, list_adapter_types
-from .config import DEFAULT_CONFIG_DIR, FRAMEWORK_ROOT, resolve_env_file
+from .config import DEFAULT_CONFIG_DIR, FRAMEWORK_ROOT, load_roles, resolve_env_file
 from .io_utils import atomic_write_text, file_lock
 
 ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
@@ -197,6 +197,8 @@ def resolve_providers_file(
 def _default_providers_payload() -> dict[str, Any]:
     return {
         "active_provider": "deepseek-harness",
+        "fallback_provider": "",
+        "role_providers": {},
         "providers": {
             "deepseek-harness": {
                 "label": "DeepSeek Harness (本地 Agent)",
@@ -243,13 +245,21 @@ def save_providers(
 def get_provider(
     provider_id: str | None = None,
     *,
+    role: str | None = None,
     config_dir: Path | None = None,
     providers_file: Path | str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Return (provider_id, provider_cfg) for explicit id or active_provider."""
+    """Return (provider_id, provider_cfg) for explicit id, role binding, or active_provider."""
     data = load_providers(config_dir=config_dir, providers_file=providers_file)
-    pid = (provider_id or data.get("active_provider") or "").strip()
     providers = data.get("providers", {})
+    explicit = (provider_id or "").strip()
+    if explicit:
+        pid = explicit
+    elif role and isinstance(data.get("role_providers"), dict):
+        role_pid = str(data["role_providers"].get(role) or "").strip()
+        pid = role_pid if (role_pid and role_pid in providers) else str(data.get("active_provider") or "").strip()
+    else:
+        pid = str(data.get("active_provider") or "").strip()
     if pid not in providers:
         raise ValueError(f"未找到供应商 '{pid}'，可用: {', '.join(providers.keys())}")
     return pid, dict(providers[pid])
@@ -266,6 +276,64 @@ def set_active_provider(
     if provider_id not in data.get("providers", {}):
         raise ValueError(f"未找到供应商 '{provider_id}'")
     data["active_provider"] = provider_id
+    return save_providers(data, config_dir=config_dir, providers_file=providers_file)
+
+
+def set_fallback_provider(
+    provider_id: str | None,
+    *,
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> dict[str, Any]:
+    """Set or clear fallback_provider in providers.json."""
+    data = load_providers(config_dir=config_dir, providers_file=providers_file)
+    clean = (provider_id or "").strip()
+    if clean and clean not in data.get("providers", {}):
+        raise ValueError(f"未找到备选供应商 '{clean}'")
+    data["fallback_provider"] = clean
+    return save_providers(data, config_dir=config_dir, providers_file=providers_file)
+
+
+def get_fallback_provider(
+    *,
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Return (provider_id, provider_cfg) for configured fallback_provider, or None."""
+    data = load_providers(config_dir=config_dir, providers_file=providers_file)
+    pid = str(data.get("fallback_provider") or "").strip()
+    providers = data.get("providers", {})
+    if not pid or pid not in providers:
+        return None
+    return pid, dict(providers[pid])
+
+
+def set_role_provider(
+    role: str,
+    provider_id: str | None,
+    *,
+    config_dir: Path | None = None,
+    providers_file: Path | str | None = None,
+) -> dict[str, Any]:
+    """Bind or clear a role-specific provider override in providers.json."""
+    clean_role = (role or "").strip()
+    valid_roles = load_roles(config_dir=config_dir)
+    if clean_role not in valid_roles:
+        raise ValueError(f"未知角色 '{clean_role}'，可用角色: {', '.join(valid_roles.keys())}")
+    data = load_providers(config_dir=config_dir, providers_file=providers_file)
+    clean_pid = (provider_id or "").strip()
+    if clean_pid.lower() in ("none", "default", "active"):
+        clean_pid = ""
+    if clean_pid and clean_pid not in data.get("providers", {}):
+        raise ValueError(f"未找到供应商 '{clean_pid}'")
+    role_map = data.get("role_providers")
+    if not isinstance(role_map, dict):
+        role_map = {}
+    if clean_pid:
+        role_map[clean_role] = clean_pid
+    else:
+        role_map.pop(clean_role, None)
+    data["role_providers"] = role_map
     return save_providers(data, config_dir=config_dir, providers_file=providers_file)
 
 
@@ -354,6 +422,12 @@ def delete_provider(
     if len(providers) <= 1:
         raise ValueError("至少需要保留一个供应商配置")
     del providers[provider_id]
+    if str(data.get("fallback_provider") or "").strip() == provider_id:
+        data["fallback_provider"] = ""
+    role_map = data.get("role_providers")
+    if isinstance(role_map, dict):
+        for rkey in [k for k, v in role_map.items() if str(v or "").strip() == provider_id]:
+            del role_map[rkey]
     return save_providers(data, config_dir=config_dir, providers_file=providers_file)
 
 

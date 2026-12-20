@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,12 @@ from typing import Any
 from .config import resolve_telemetry_file
 from .io_utils import file_lock
 from .pricing import DEFAULT_USD_TO_CNY, calculate_cost, load_pricing
+
+_CACHE_LOCK = threading.RLock()
+_RECORDS_CACHE: dict[Path, tuple[int, int, int, bytes, int, list[dict[str, Any]]]] = {}
+_DIR_MARKER_CACHE: dict[Path, tuple[float, tuple[str, str] | None]] = {}
+_DIR_MARKER_TTL_SEC = 10.0
+_HEADER_BYTES = 128
 
 
 def _empty_usage() -> dict[str, int]:
@@ -54,6 +62,31 @@ def _normalize_usage(raw: Any) -> dict[str, int]:
     return usage
 
 
+def _read_dir_marker(parent: Path) -> tuple[str, str] | None:
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _DIR_MARKER_CACHE.get(parent)
+        if cached is not None and (now - cached[0]) < _DIR_MARKER_TTL_SEC:
+            return cached[1]
+    result: tuple[str, str] | None = None
+    marker = parent / ".conversation.json"
+    if marker.is_file():
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            meta = None
+        if isinstance(meta, dict):
+            cid = str(meta.get("conversation_id") or "").strip()
+            folder = str(meta.get("folder_name") or "").strip()
+            title = str(meta.get("current_title") or "").strip()
+            label = f"{folder} · {title}" if (folder and title) else (folder or title or cid)
+            if cid:
+                result = (cid, label)
+    with _CACHE_LOCK:
+        _DIR_MARKER_CACHE[parent] = (now, result)
+    return result
+
+
 def _discover_conversation_markers(roots: list[Path]) -> list[tuple[str, str]]:
     """Collect (conversation_id, friendly_label) pairs by walking ancestor dirs for .conversation.json."""
     found: list[tuple[str, str]] = []
@@ -67,20 +100,9 @@ def _discover_conversation_markers(roots: list[Path]) -> list[tuple[str, str]]:
             if parent in seen_dirs:
                 continue
             seen_dirs.add(parent)
-            marker = parent / ".conversation.json"
-            if not marker.is_file():
-                continue
-            try:
-                meta = json.loads(marker.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if isinstance(meta, dict):
-                cid = str(meta.get("conversation_id") or "").strip()
-                folder = str(meta.get("folder_name") or "").strip()
-                title = str(meta.get("current_title") or "").strip()
-                label = f"{folder} · {title}" if (folder and title) else (folder or title or cid)
-                if cid:
-                    found.append((cid, label))
+            hit = _read_dir_marker(parent)
+            if hit is not None:
+                found.append(hit)
     return found
 
 
@@ -141,53 +163,113 @@ def append_usage_record(
     return target
 
 
+def _parse_telemetry_line(line: str) -> dict[str, Any] | None:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    obj["usage"] = _normalize_usage(obj.get("usage"))
+    if not obj.get("model"):
+        obj["model"] = "deepseek-flash"
+    if not obj.get("provider_id"):
+        obj["provider_id"] = "deepseek-harness"
+    if not obj.get("conversation_id"):
+        workdir_str = str(obj.get("workdir") or "")
+        log_str = str(obj.get("log_file") or "")
+        extra_dirs = [Path(log_str).parent] if log_str else []
+        if workdir_str or extra_dirs:
+            cid, clabel = detect_conversation_meta(
+                Path(workdir_str or "."),
+                extra_search_dirs=extra_dirs,
+            )
+            obj["conversation_id"] = cid
+            obj["conversation_label"] = clabel
+        else:
+            obj["conversation_id"] = "default"
+            obj["conversation_label"] = "默认对话"
+    elif obj.get("log_file") and (
+        not obj.get("conversation_label")
+        or obj.get("conversation_label") == obj.get("conversation_id")
+    ):
+        _cid, clabel = detect_conversation_meta(
+            Path(str(obj.get("workdir") or ".")),
+            explicit_id=str(obj.get("conversation_id") or ""),
+            extra_search_dirs=[Path(str(obj["log_file"])).parent],
+        )
+        if clabel and clabel != obj.get("conversation_id"):
+            obj["conversation_label"] = clabel
+    return obj
+
+
+def _clone_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{**rec, "usage": dict(rec["usage"])} for rec in records]
+
+
 def load_usage_records(telemetry_file: Path | str | None = None) -> list[dict[str, Any]]:
-    """Read all valid records from the global JSONL telemetry ledger."""
+    """Read all valid records from the global JSONL telemetry ledger with incremental caching."""
     target = resolve_telemetry_file(telemetry_file)
     if not target.is_file():
+        with _CACHE_LOCK:
+            _RECORDS_CACHE.pop(target, None)
+        return []
+    try:
+        st = target.stat()
+    except OSError:
+        return []
+
+    mtime_ns = st.st_mtime_ns
+    ctime_ns = st.st_ctime_ns
+    size = st.st_size
+    try:
+        with target.open("rb") as fh:
+            header = fh.read(_HEADER_BYTES)
+    except OSError:
+        return []
+
+    tail_to_parse: tuple[bytes, int, list[dict[str, Any]]] | None = None
+    with _CACHE_LOCK:
+        cached = _RECORDS_CACHE.get(target)
+        if cached is not None:
+            c_mtime, c_ctime, c_size, c_header, c_offset, c_records = cached
+            if c_mtime == mtime_ns and c_ctime == ctime_ns and c_size == size and c_header == header:
+                return _clone_records(c_records)
+            if size > c_size and c_header and header.startswith(c_header):
+                try:
+                    with target.open("rb") as fh:
+                        fh.seek(c_offset)
+                        tail_bytes = fh.read()
+                        new_offset = c_offset + len(tail_bytes)
+                    tail_to_parse = (tail_bytes, new_offset, list(c_records))
+                except OSError:
+                    tail_to_parse = None
+
+    if tail_to_parse is not None:
+        tail_bytes, new_offset, new_records = tail_to_parse
+        for raw_line in tail_bytes.decode("utf-8", errors="replace").splitlines():
+            parsed = _parse_telemetry_line(raw_line)
+            if parsed is not None:
+                new_records.append(parsed)
+        with _CACHE_LOCK:
+            _RECORDS_CACHE[target] = (mtime_ns, ctime_ns, size, header, new_offset, new_records)
+        return _clone_records(new_records)
+
+    try:
+        full_bytes = target.read_bytes()
+    except OSError:
         return []
     records: list[dict[str, Any]] = []
-    for line in target.read_text(encoding="utf-8", errors="replace").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            obj["usage"] = _normalize_usage(obj.get("usage"))
-            if not obj.get("model"):
-                obj["model"] = "deepseek-flash"
-            if not obj.get("provider_id"):
-                obj["provider_id"] = "deepseek-harness"
-            if not obj.get("conversation_id"):
-                workdir_str = str(obj.get("workdir") or "")
-                log_str = str(obj.get("log_file") or "")
-                extra_dirs = [Path(log_str).parent] if log_str else []
-                if workdir_str or extra_dirs:
-                    cid, clabel = detect_conversation_meta(
-                        Path(workdir_str or "."),
-                        extra_search_dirs=extra_dirs,
-                    )
-                    obj["conversation_id"] = cid
-                    obj["conversation_label"] = clabel
-                else:
-                    obj["conversation_id"] = "default"
-                    obj["conversation_label"] = "默认对话"
-            elif obj.get("log_file") and (
-                not obj.get("conversation_label")
-                or obj.get("conversation_label") == obj.get("conversation_id")
-            ):
-                _cid, clabel = detect_conversation_meta(
-                    Path(str(obj.get("workdir") or ".")),
-                    explicit_id=str(obj.get("conversation_id") or ""),
-                    extra_search_dirs=[Path(str(obj["log_file"])).parent],
-                )
-                if clabel and clabel != obj.get("conversation_id"):
-                    obj["conversation_label"] = clabel
-            records.append(obj)
-    return records
+    for raw_line in full_bytes.decode("utf-8", errors="replace").splitlines():
+        parsed = _parse_telemetry_line(raw_line)
+        if parsed is not None:
+            records.append(parsed)
+    with _CACHE_LOCK:
+        _RECORDS_CACHE[target] = (mtime_ns, ctime_ns, size, header, len(full_bytes), records)
+    return _clone_records(records)
 
 
 def _new_bucket(extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -196,6 +278,7 @@ def _new_bucket(extra: dict[str, Any] | None = None) -> dict[str, Any]:
         "ok_calls": 0,
         "error_calls": 0,
         "steps": 0,
+        "duration_sec": 0.0,
         "input_tokens": 0,
         "output_tokens": 0,
         "cache_read_tokens": 0,
@@ -218,6 +301,7 @@ def _accumulate(bucket: dict[str, Any], rec: dict[str, Any], cost_info: dict[str
     else:
         bucket["error_calls"] += 1
     bucket["steps"] += int(rec.get("steps") or 0)
+    bucket["duration_sec"] = round(bucket["duration_sec"] + max(0.0, float(rec.get("duration_sec") or 0.0)), 3)
     usage = rec["usage"]
     bucket["input_tokens"] += usage["input_tokens"]
     bucket["output_tokens"] += usage["output_tokens"]
@@ -229,6 +313,18 @@ def _accumulate(bucket: dict[str, Any], rec: dict[str, Any], cost_info: dict[str
         bucket["estimated_saved_main_output_tokens"] += int(round(usage["output_tokens"] * 0.85))
     bucket["cost_cny"] = round(bucket["cost_cny"] + float(cost_info["total_cost_cny"]), 6)
     bucket["cost_usd"] = round(bucket["cost_usd"] + float(cost_info["total_cost_usd"]), 6)
+
+
+def _finalize_bucket_metrics(bucket: dict[str, Any]) -> dict[str, Any]:
+    calls = int(bucket.get("calls") or 0)
+    ok_calls = int(bucket.get("ok_calls") or 0)
+    inp = int(bucket.get("input_tokens") or 0)
+    cr = int(bucket.get("cache_read_tokens") or 0)
+    dur = float(bucket.get("duration_sec") or 0.0)
+    bucket["cache_hit_rate_pct"] = round((cr / (inp + cr)) * 100.0, 1) if (inp + cr) > 0 else 0.0
+    bucket["success_rate_pct"] = round((ok_calls / calls) * 100.0, 1) if calls > 0 else 0.0
+    bucket["avg_duration_sec"] = round(dur / calls, 2) if calls > 0 else 0.0
+    return bucket
 
 
 def _iso_week_key(dt: date) -> str:
@@ -377,18 +473,36 @@ def summarize_usage(
         calls = max(1, item["calls"])
         item["avg_cost_cny"] = round(item["cost_cny"] / calls, 6)
         item["avg_cost_usd"] = round(item["cost_usd"] / calls, 6)
+        _finalize_bucket_metrics(item)
         by_conversation.append(item)
     by_conversation.sort(key=lambda x: x["last_used_at"], reverse=True)
 
     by_provider = sorted(
-        by_provider_map.values(),
+        (_finalize_bucket_metrics(item) for item in by_provider_map.values()),
         key=lambda x: x["cost_cny"],
         reverse=True,
     )
 
+    _finalize_bucket_metrics(today_bucket)
+    _finalize_bucket_metrics(week_bucket)
+    _finalize_bucket_metrics(month_bucket)
+    _finalize_bucket_metrics(all_time_bucket)
+    by_day_list = [_finalize_bucket_metrics(by_day_map[k]) for k in day_keys]
+    by_week_list = [_finalize_bucket_metrics(by_week_map[k]) for k in week_keys]
+    by_month_list = [_finalize_bucket_metrics(by_month_map[k]) for k in month_keys]
+
     recent_items: list[dict[str, Any]] = []
     if recent_limit > 0:
         for rec, cost_info in reversed(enriched_records[-recent_limit:]):
+            log_file_str = str(rec.get("log_file") or "")
+            log_uri_str = ""
+            if log_file_str:
+                try:
+                    log_path = Path(log_file_str).resolve()
+                    if log_path.suffix == ".jsonl":
+                        log_uri_str = log_path.as_uri()
+                except (OSError, ValueError):
+                    log_uri_str = ""
             recent_items.append(
                 {
                     "timestamp": rec.get("timestamp", ""),
@@ -401,13 +515,16 @@ def summarize_usage(
                     "role": rec.get("role") or "coder",
                     "mode": rec.get("mode") or "workspace-write",
                     "status": rec.get("status") or "unknown",
+                    "error_code": str(rec.get("error_code") or ""),
+                    "failover_from": str(rec.get("failover_from") or ""),
                     "steps": int(rec.get("steps") or 0),
                     "duration_sec": float(rec.get("duration_sec") or 0.0),
                     "session_id": rec.get("session_id"),
                     "workdir": rec.get("workdir", ""),
                     "usage": rec["usage"],
                     "cost": cost_info,
-                    "log_file": rec.get("log_file", ""),
+                    "log_file": log_file_str,
+                    "log_uri": log_uri_str,
                 }
             )
 
@@ -419,9 +536,9 @@ def summarize_usage(
         "this_month": month_bucket,
         "all_time": all_time_bucket,
         "by_conversation": by_conversation,
-        "by_day": [by_day_map[k] for k in day_keys],
-        "by_week": [by_week_map[k] for k in week_keys],
-        "by_month": [by_month_map[k] for k in month_keys],
+        "by_day": by_day_list,
+        "by_week": by_week_list,
+        "by_month": by_month_list,
         "by_provider": by_provider,
         "recent": recent_items,
     }
@@ -469,6 +586,30 @@ def import_from_dsh_logs(
             evt_type = evt.get("type")
             if evt_type == "delegate_meta":
                 meta = evt
+                continue
+            if evt_type == "http_response":
+                body = evt.get("body")
+                if isinstance(body, dict) and isinstance(body.get("usage"), dict):
+                    raw_u = body["usage"]
+                    prompt_tok = max(0, int(raw_u.get("prompt_tokens") or raw_u.get("input_tokens") or 0))
+                    out_tok = max(0, int(raw_u.get("completion_tokens") or raw_u.get("output_tokens") or 0))
+                    details = raw_u.get("prompt_tokens_details")
+                    cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+                    if not cached:
+                        cached = int(raw_u.get("prompt_cache_hit_tokens") or 0)
+                    cached = max(0, cached)
+                    uncached = max(0, prompt_tok - cached) if cached <= prompt_tok else prompt_tok
+                    total_tok = max(0, int(raw_u.get("total_tokens") or (prompt_tok + out_tok)))
+                    has_summary_usage = True
+                    summary_usage = _normalize_usage(
+                        {
+                            "input_tokens": uncached,
+                            "output_tokens": out_tok,
+                            "cache_read_tokens": cached,
+                            "cache_write_tokens": 0,
+                            "total_tokens": total_tok,
+                        }
+                    )
                 continue
             if evt_type == "delegate_end":
                 end_meta = evt

@@ -359,6 +359,13 @@
     }
 
     .table-wrap { overflow-x: auto; }
+    .table-wrap.scroll-y { max-height: 268px; overflow-y: auto; }
+    .table-wrap.scroll-y thead th {
+      position: sticky;
+      top: 0;
+      background: var(--bg-secondary);
+      z-index: 1;
+    }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td {
       text-align: left;
@@ -389,6 +396,17 @@
     }
     .model-card.active { border-color: var(--accent); background: var(--accent-soft); }
     .model-card-head { display: flex; flex-direction: column; gap: 2px; }
+    .model-card-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .ready-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+      background: var(--text-tertiary);
+    }
+    .ready-dot.ok { background: var(--success); }
+    .ready-dot.warn { background: var(--warning); }
     .model-card-name {
       font-size: 14px;
       font-weight: 600;
@@ -423,6 +441,53 @@
       color: var(--success);
       cursor: default;
     }
+    .state-pill.fallback-active {
+      background: var(--warning-bg);
+      border-color: transparent;
+      color: var(--warning);
+    }
+    .model-card-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .role-routing-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 8px;
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-secondary);
+    }
+    .role-route-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .role-route-item label {
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+    .role-route-item select {
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-size: 11.5px;
+    }
+    .price-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .log-link-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      padding: 0;
+      font: inherit;
+      cursor: pointer;
+      text-decoration: underline dotted;
+    }
+    .log-link-btn:hover { text-decoration: underline; }
 
     .add-model-card {
       min-height: 92px;
@@ -601,8 +666,13 @@
       grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 8px;
     }
+    .settings-tools-row-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
     @media (max-width: 480px) {
-      .settings-tools-row { grid-template-columns: 1fr; }
+      .settings-tools-row, .settings-tools-row-2 { grid-template-columns: 1fr; }
     }
     .setting-box.compact {
       padding: 8px 10px;
@@ -728,7 +798,7 @@
 
         <div class="card">
           <div class="section-title"><span id="convTitle">对话消耗统计</span></div>
-          <div class="table-wrap">
+          <div class="table-wrap scroll-y">
             <table>
               <thead>
                 <tr>
@@ -749,7 +819,7 @@
           <span id="detailsTitle">单次调用与计价明细</span>
           <span id="debugHint" class="toast"></span>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap scroll-y">
           <table>
             <thead>
               <tr>
@@ -773,6 +843,7 @@
           <span id="providerToast" class="toast"></span>
         </div>
         <div id="modelGrid" class="model-grid"></div>
+        <div id="roleRoutingBar" class="role-routing-bar" style="display:none;"></div>
       </div>
 
       <div class="card">
@@ -901,6 +972,16 @@
             <button id="runEnvTestBtn" class="btn sm" type="button">运行测试</button>
           </div>
         </div>
+        <div class="settings-tools-row-2">
+          <div class="setting-box compact">
+            <span id="lblLiveTest" style="font-weight:600;font-size:12px;">实时连通性</span>
+            <button id="runLiveTestBtn" class="btn sm" type="button">实测连通</button>
+          </div>
+          <div class="setting-box compact">
+            <span id="lblSyncPricing" style="font-weight:600;font-size:12px;">汇率与定价</span>
+            <button id="syncPricingBtn" class="btn sm" type="button">同步定价</button>
+          </div>
+        </div>
         <div id="envTestResult" class="toast" style="min-height:16px;"></div>
       </div>
 
@@ -947,6 +1028,15 @@
         <div id="customBaseUrlField" class="field"><label id="lblBaseUrl" for="customBaseUrlInput">-</label><input id="customBaseUrlInput" placeholder="https://api.example.com/v1" /></div>
         <div id="customCommandField" class="field" style="display:none;"><label id="lblCliCmd" for="customCommandInput">-</label><input id="customCommandInput" placeholder="workbuddy run --model {model}" /></div>
         <div class="field"><label id="lblCustomSecret" for="customSecretInput">-</label><input id="customSecretInput" type="password" placeholder="sk-..." /></div>
+      </div>
+
+      <div class="setting-box" style="gap:6px;">
+        <span id="lblPriceOverride" style="font-size:11.5px;color:var(--text-secondary);">模型单价（USD / 1M Token，留空保持默认）</span>
+        <div class="price-grid-3">
+          <div class="field"><label id="lblPriceIn" for="priceInputPer1M">输入</label><input id="priceInputPer1M" type="number" step="0.001" min="0" placeholder="0.30" /></div>
+          <div class="field"><label id="lblPriceCache" for="priceCachePer1M">缓存读取</label><input id="priceCachePer1M" type="number" step="0.001" min="0" placeholder="0.03" /></div>
+          <div class="field"><label id="lblPriceOut" for="priceOutputPer1M">输出</label><input id="priceOutputPer1M" type="number" step="0.001" min="0" placeholder="1.20" /></div>
+        </div>
       </div>
 
       <div id="apiModalToast" class="toast"></div>

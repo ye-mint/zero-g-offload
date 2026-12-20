@@ -10,6 +10,10 @@ interface UsageBucket {
   ok_calls: number;
   error_calls: number;
   steps: number;
+  duration_sec?: number;
+  cache_hit_rate_pct?: number;
+  success_rate_pct?: number;
+  avg_duration_sec?: number;
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
@@ -35,6 +39,11 @@ interface ConversationRow extends UsageBucket {
   avg_cost_usd: number;
 }
 
+interface ProviderUsageRow extends UsageBucket {
+  provider_id: string;
+  model: string;
+}
+
 interface RecentCall {
   timestamp: string;
   conversation_label: string;
@@ -42,7 +51,11 @@ interface RecentCall {
   provider_id: string;
   model: string;
   status: string;
+  error_code?: string;
+  failover_from?: string;
   duration_sec: number;
+  log_file?: string;
+  log_uri?: string;
   usage: { total_tokens: number };
   cost: { total_cost_cny: number; total_cost_usd: number };
 }
@@ -109,6 +122,8 @@ interface VendorPreset {
 
 interface PricingModelEntry {
   input_per_1m: number;
+  cache_read_per_1m?: number;
+  cache_write_per_1m?: number;
   output_per_1m: number;
   currency: string;
 }
@@ -129,7 +144,10 @@ interface DashboardState {
   debug_log_uri?: string;
   policy: PolicyData;
   presets: Record<string, { label: string; description: string }>;
+  roles?: Record<string, { description?: string; mode?: string }>;
   active_provider: string;
+  fallback_provider?: string;
+  role_providers?: Record<string, string>;
   providers: ProviderItem[];
   vendor_presets: VendorPreset[];
   pricing: PricingData;
@@ -146,6 +164,7 @@ interface DashboardState {
     by_day: UsageBucket[];
     by_week: UsageBucket[];
     by_month: UsageBucket[];
+    by_provider?: ProviderUsageRow[];
     recent: RecentCall[];
   };
   doctor: {
@@ -156,7 +175,7 @@ interface DashboardState {
   };
 }
 
-const app = new App({ name: 'Zero-G Offload', version: '3.3.0' }, {});
+const app = new App({ name: 'Zero-G Offload', version: '3.4.0' }, {});
 
 let currentState: DashboardState | null = null;
 let currentLang: LanguageCode = 'zh-CN';
@@ -390,6 +409,10 @@ function applyStaticTranslations(lang: LanguageCode): void {
   el<HTMLButtonElement>('openDebugLogBtn').textContent = t(lang, 'btnOpenDebugLog');
   el<HTMLSpanElement>('lblEnvTest').textContent = t(lang, 'lblEnvTest');
   el<HTMLButtonElement>('runEnvTestBtn').textContent = t(lang, 'btnRunEnvTestShort');
+  el<HTMLSpanElement>('lblLiveTest').textContent = t(lang, 'lblLiveTest');
+  el<HTMLButtonElement>('runLiveTestBtn').textContent = t(lang, 'btnRunLiveTest');
+  el<HTMLSpanElement>('lblSyncPricing').textContent = t(lang, 'lblSyncPricing');
+  el<HTMLButtonElement>('syncPricingBtn').textContent = t(lang, 'btnSyncPricing');
   el<HTMLSpanElement>('lblConfigFile').textContent = t(lang, 'lblConfigShort');
   el<HTMLButtonElement>('openConfigBtn').textContent = t(lang, 'btnOpenConfigShort');
   el<HTMLButtonElement>('settingsModalCancelBtn').textContent = t(lang, 'btnCancel');
@@ -410,6 +433,10 @@ function applyStaticTranslations(lang: LanguageCode): void {
   el<HTMLLabelElement>('lblBaseUrl').textContent = t(lang, 'lblBaseUrl');
   el<HTMLLabelElement>('lblCliCmd').textContent = t(lang, 'lblCliCmd');
   el<HTMLLabelElement>('lblCustomSecret').textContent = t(lang, 'lblCustomSecret');
+  el<HTMLSpanElement>('lblPriceOverride').textContent = t(lang, 'lblPriceOverride');
+  el<HTMLLabelElement>('lblPriceIn').textContent = t(lang, 'lblPriceIn');
+  el<HTMLLabelElement>('lblPriceCache').textContent = t(lang, 'lblPriceCache');
+  el<HTMLLabelElement>('lblPriceOut').textContent = t(lang, 'lblPriceOut');
   el<HTMLButtonElement>('apiModalDeleteBtn').textContent = t(lang, 'btnDelete');
   el<HTMLButtonElement>('apiModalCancelBtn').textContent = t(lang, 'btnCancel');
   el<HTMLButtonElement>('apiModalSaveBtn').textContent = t(lang, 'btnSave');
@@ -515,9 +542,15 @@ function renderHeaderAndMetrics(state: DashboardState): void {
   const totalTokEl = el<HTMLDivElement>('totalTokMainVal');
   totalTokEl.textContent = `${fmtCompact(all_time.total_tokens)} tokens`;
   const allEff = Number(all_time.effective_tokens ?? (all_time.input_tokens + all_time.output_tokens));
+  const hitRate = Number(all_time.cache_hit_rate_pct ?? (
+    (all_time.input_tokens + all_time.cache_read_tokens) > 0
+      ? Math.round((all_time.cache_read_tokens / (all_time.input_tokens + all_time.cache_read_tokens)) * 1000) / 10
+      : 0
+  ));
   totalTokEl.title = t(currentLang, 'totalTokTooltip', {
     eff: fmtCompact(allEff),
     cache: fmtCompact(all_time.cache_read_tokens),
+    hit: hitRate.toFixed(1),
   });
   const savedPct = all_time.output_tokens > 0
     ? Math.min(99, Math.round((all_time.estimated_saved_main_output_tokens / all_time.output_tokens) * 100))
@@ -712,18 +745,22 @@ function renderConversationAndDetails(state: DashboardState): void {
   } else {
     for (const item of recent) {
       const tr = document.createElement('tr');
-      const statusLabel = item.status === 'ok'
+      const statusBase = item.status === 'ok'
         ? t(currentLang, 'statusOk')
         : item.status === 'timeout'
           ? t(currentLang, 'statusTimeout')
           : item.status === 'cancelled'
             ? t(currentLang, 'statusCancelled')
             : t(currentLang, 'statusError');
+      const statusLabel = item.status !== 'ok' && item.error_code
+        ? `${statusBase} (${item.error_code})`
+        : statusBase;
+      const modelLabel = item.model || item.provider_id;
       const cells = [
         fmtDateTimeYYMMDD(item.timestamp),
         item.conversation_label || '-',
         item.task_name || '-',
-        item.model || item.provider_id,
+        modelLabel,
         statusLabel,
         fmtCompact(item.usage?.total_tokens || 0),
         fmtMoney(item.cost?.total_cost_cny || 0, item.cost?.total_cost_usd || 0, cur),
@@ -732,15 +769,29 @@ function renderConversationAndDetails(state: DashboardState): void {
       cells.forEach((txt, idx) => {
         const td = document.createElement('td');
         if (idx === 0 || idx >= 5) td.className = 'mono';
-        if (idx === 4) {
-          td.style.color = item.status === 'ok'
-            ? 'var(--success)'
-            : (item.status === 'timeout' || item.status === 'cancelled')
-              ? 'var(--warning)'
-              : 'var(--danger)';
-          td.style.fontWeight = '600';
+        if (idx === 2 && item.log_file) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'log-link-btn';
+          btn.textContent = txt;
+          btn.title = t(currentLang, 'openRunLogHint');
+          btn.addEventListener('click', () => void openRunLogFromDetails(item));
+          td.appendChild(btn);
+        } else {
+          if (idx === 3 && item.failover_from) {
+            td.title = t(currentLang, 'failoverHint', { src: item.failover_from });
+          }
+          if (idx === 4) {
+            td.style.color = item.status === 'ok'
+              ? 'var(--success)'
+              : (item.status === 'timeout' || item.status === 'cancelled')
+                ? 'var(--warning)'
+                : 'var(--danger)';
+            td.style.fontWeight = '600';
+            if (item.error_code) td.title = item.error_code;
+          }
+          td.textContent = txt;
         }
-        td.textContent = txt;
         tr.appendChild(td);
       });
       recBody.appendChild(tr);
@@ -751,26 +802,58 @@ function renderConversationAndDetails(state: DashboardState): void {
 function renderModelManagement(state: DashboardState): void {
   const grid = el<HTMLDivElement>('modelGrid');
   grid.innerHTML = '';
+  const cur = state.pricing.display_currency || 'CNY';
+
+  const statsByProvider = new Map<string, { calls: number; cost_cny: number; cost_usd: number }>();
+  for (const row of state.usage.by_provider || []) {
+    const prev = statsByProvider.get(row.provider_id) || { calls: 0, cost_cny: 0, cost_usd: 0 };
+    statsByProvider.set(row.provider_id, {
+      calls: prev.calls + (row.calls || 0),
+      cost_cny: prev.cost_cny + (row.cost_cny || 0),
+      cost_usd: prev.cost_usd + (row.cost_usd || 0),
+    });
+  }
 
   for (const prov of state.providers) {
     const card = document.createElement('div');
     card.className = `model-card ${prov.active ? 'active' : ''}`;
     const targetInfo = prov.health?.base_url || prov.base_url || prov.health?.binary || prov.command || 'local';
-    const readyTxt = prov.health?.ready === false ? 'not-ready' : 'ready';
+    const isReady = prov.health?.ready !== false;
+    const readyTxt = isReady ? 'ready' : 'not-ready';
     card.title = `[${prov.adapter}] ${targetInfo} · ${readyTxt}`;
 
     const head = document.createElement('div');
     head.className = 'model-card-head';
+    const titleRow = document.createElement('div');
+    titleRow.className = 'model-card-title-row';
+    const dot = document.createElement('span');
+    dot.className = `ready-dot ${isReady ? 'ok' : 'warn'}`;
     const nameEl = document.createElement('div');
     nameEl.className = 'model-card-name';
     nameEl.textContent = prov.model || prov.id;
+    titleRow.append(dot, nameEl);
+
     const subEl = document.createElement('div');
     subEl.className = 'model-card-sub';
-    subEl.textContent = prov.label || prov.id;
-    head.append(nameEl, subEl);
+    const baseSub = prov.label || prov.id;
+    const pStats = statsByProvider.get(prov.id);
+    if (!isReady && prov.api_key_configured === false) {
+      subEl.textContent = `${baseSub} · ${t(currentLang, 'cardKeyMissing')}`;
+    } else if (pStats && pStats.calls > 0) {
+      subEl.textContent = `${baseSub} · ${t(currentLang, 'cardProviderStats', {
+        calls: pStats.calls,
+        cost: fmtMoney(pStats.cost_cny, pStats.cost_usd, cur),
+      })}`;
+    } else {
+      subEl.textContent = baseSub;
+    }
+    head.append(titleRow, subEl);
 
     const foot = document.createElement('div');
     foot.className = 'model-card-foot';
+
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'model-card-actions';
 
     const statePill = document.createElement('button');
     statePill.type = 'button';
@@ -779,6 +862,17 @@ function renderModelManagement(state: DashboardState): void {
     if (!prov.active) {
       statePill.addEventListener('click', () => void switchProvider(prov.id));
     }
+    actionsWrap.appendChild(statePill);
+
+    const isFallback = Boolean(state.fallback_provider && state.fallback_provider === prov.id);
+    if (!prov.active || isFallback) {
+      const fbPill = document.createElement('button');
+      fbPill.type = 'button';
+      fbPill.className = `state-pill ${isFallback ? 'fallback-active' : ''}`;
+      fbPill.textContent = t(currentLang, isFallback ? 'pillFallbackActive' : 'pillFallbackSet');
+      fbPill.addEventListener('click', () => void toggleFallbackProvider(prov.id, prov.model || prov.id, isFallback));
+      actionsWrap.appendChild(fbPill);
+    }
 
     const editBtn = document.createElement('button');
     editBtn.type = 'button';
@@ -786,7 +880,7 @@ function renderModelManagement(state: DashboardState): void {
     editBtn.textContent = t(currentLang, 'btnEdit');
     editBtn.addEventListener('click', () => openApiModal(prov));
 
-    foot.append(statePill, editBtn);
+    foot.append(actionsWrap, editBtn);
     card.append(head, foot);
     grid.appendChild(card);
   }
@@ -797,6 +891,38 @@ function renderModelManagement(state: DashboardState): void {
   addCard.textContent = t(currentLang, 'btnAddApi');
   addCard.addEventListener('click', () => openApiModal(null));
   grid.appendChild(addCard);
+
+  const routingBar = el<HTMLDivElement>('roleRoutingBar');
+  const roleKeys = Object.keys(state.roles || {});
+  if (roleKeys.length > 0 && state.providers.length > 0) {
+    routingBar.style.display = 'grid';
+    routingBar.innerHTML = '';
+    const roleMap = state.role_providers || {};
+    for (const roleKey of roleKeys) {
+      const item = document.createElement('div');
+      item.className = 'role-route-item';
+      const lbl = document.createElement('label');
+      lbl.textContent = `${t(currentLang, 'roleRoutingTitle')} · ${roleKey}`;
+      const sel = document.createElement('select');
+      const defOpt = document.createElement('option');
+      defOpt.value = '';
+      defOpt.textContent = t(currentLang, 'roleFollowActive');
+      sel.appendChild(defOpt);
+      for (const prov of state.providers) {
+        const opt = document.createElement('option');
+        opt.value = prov.id;
+        opt.textContent = `${prov.model || prov.id} (${prov.id})`;
+        sel.appendChild(opt);
+      }
+      sel.value = roleMap[roleKey] || '';
+      sel.addEventListener('change', () => void updateRoleProvider(roleKey, sel.value));
+      item.append(lbl, sel);
+      routingBar.appendChild(item);
+    }
+  } else {
+    routingBar.style.display = 'none';
+    routingBar.innerHTML = '';
+  }
 }
 
 function presetLocalizedMeta(key: string, fallback: { label: string; description: string }): { label: string; description: string } {
@@ -847,15 +973,69 @@ function renderPolicyForm(state: DashboardState): void {
   customBtn.textContent = t(currentLang, isCustom ? 'btnCustomizePolicyActive' : 'btnCustomizePolicy');
 }
 
+const PRICE_BOUNDARY_CHARS = ['-', ':', '/', '.', '_', '@'];
+
+function matchModelPriceEntry(model: string, models: Record<string, PricingModelEntry>): PricingModelEntry | null {
+  const clean = (model || '').trim();
+  if (clean && models[clean]) return models[clean];
+  const lower = clean.toLowerCase();
+  const entries = Object.entries(models).filter(([k]) => k !== '_default');
+  for (const [k, v] of entries) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  const candidates = [lower];
+  if (clean.includes('/')) {
+    const tail = clean.slice(clean.lastIndexOf('/') + 1).trim().toLowerCase();
+    if (tail) {
+      for (const [k, v] of entries) {
+        if (k.toLowerCase() === tail) return v;
+      }
+      candidates.push(tail);
+    }
+  }
+  let bestKey = '';
+  let bestVal: PricingModelEntry | null = null;
+  for (const [k, v] of entries) {
+    const kl = k.toLowerCase();
+    for (const cand of candidates) {
+      if (cand.startsWith(kl) && (cand.length === kl.length || PRICE_BOUNDARY_CHARS.includes(cand[kl.length]))) {
+        if (k.length > bestKey.length) {
+          bestKey = k;
+          bestVal = v;
+        }
+        break;
+      }
+    }
+  }
+  return bestVal || models['_default'] || null;
+}
+
 function getActiveModelCnyPer1M(state: DashboardState): number {
   const models = state.pricing.models || {};
-  const entry = models[state.doctor.active_model] || models['_default'];
+  const entry = matchModelPriceEntry(state.doctor.active_model, models);
   if (!entry) return 2.0;
   let blended = 0.6 * Number(entry.input_per_1m || 0) + 0.4 * Number(entry.output_per_1m || 0);
   if (entry.currency === 'USD') {
     blended *= Number(state.pricing.usd_to_cny || 6.7);
   }
   return blended > 0 ? blended : 2.0;
+}
+
+function prefillPriceInputs(model: string): void {
+  if (!currentState) return;
+  const entry = matchModelPriceEntry(model, currentState.pricing.models || {});
+  const inEl = el<HTMLInputElement>('priceInputPer1M');
+  const crEl = el<HTMLInputElement>('priceCachePer1M');
+  const outEl = el<HTMLInputElement>('priceOutputPer1M');
+  if (entry && model.trim()) {
+    inEl.value = String(entry.input_per_1m ?? '');
+    crEl.value = String(entry.cache_read_per_1m ?? 0);
+    outEl.value = String(entry.output_per_1m ?? '');
+  } else {
+    inEl.value = '';
+    crEl.value = '';
+    outEl.value = '';
+  }
 }
 
 function syncQuotaInputUI(): void {
@@ -989,11 +1169,14 @@ async function saveSettingsModal(): Promise<void> {
   }
 }
 
-async function runEnvTestInSettings(): Promise<void> {
-  const btn = el<HTMLButtonElement>('runEnvTestBtn');
+async function runEnvTestInSettings(live = false): Promise<void> {
+  const btn = el<HTMLButtonElement>(live ? 'runLiveTestBtn' : 'runEnvTestBtn');
   btn.disabled = true;
+  if (live) {
+    setToast('envTestResult', t(currentLang, 'liveTestRunning'));
+  }
   try {
-    const data = await callAppTool<DashboardState>('app_run_doctor', { live: false }, 'envTestResult');
+    const data = await callAppTool<DashboardState>('app_run_doctor', { live }, 'envTestResult');
     if (data) {
       renderAll(data);
       if (data.doctor.ready) {
@@ -1012,6 +1195,22 @@ async function runEnvTestInSettings(): Promise<void> {
           'err',
         );
       }
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function syncPricingInSettings(): Promise<void> {
+  const btn = el<HTMLButtonElement>('syncPricingBtn');
+  btn.disabled = true;
+  setToast('envTestResult', t(currentLang, 'syncingPricing'));
+  try {
+    const data = await callAppTool<DashboardState>('app_sync_pricing', {}, 'envTestResult');
+    if (data) {
+      renderAll(data);
+      const rate = Number(data.pricing?.usd_to_cny || 6.7).toFixed(4);
+      setToast('envTestResult', t(currentLang, 'toastPricingSynced', { rate }), 'ok');
     }
   } finally {
     btn.disabled = false;
@@ -1039,6 +1238,31 @@ async function openConfigFileFromSettings(): Promise<void> {
   const fallback = await callAppTool<{ settings_file: string }>('app_open_config_file', {}, 'settingsModalToast');
   if (fallback?.settings_file) {
     setToast('settingsModalToast', t(currentLang, 'toastConfigOpened', { path: fallback.settings_file }), 'ok');
+  }
+}
+
+async function openRunLogFromDetails(item: RecentCall): Promise<void> {
+  if (!item.log_file) return;
+  if (item.log_uri) {
+    try {
+      const res = await app.request(
+        {
+          method: 'com.google.antigravity/toggle-aux-pane',
+          params: { tabType: 'fileView', uri: item.log_uri },
+        },
+        { parse: (v: unknown) => v as { isError?: boolean } },
+      );
+      if (!res?.isError) {
+        setLocalizedToast('policyToast', (lang) => t(lang, 'toastRunLogOpened'), 'ok');
+        return;
+      }
+    } catch {
+      // Fall back to OS opener tool
+    }
+  }
+  const fallback = await callAppTool<{ log_file: string }>('app_open_run_log', { log_file: item.log_file }, 'policyToast');
+  if (fallback?.log_file) {
+    setLocalizedToast('policyToast', (lang) => t(lang, 'toastRunLogOpened'), 'ok');
   }
 }
 
@@ -1100,6 +1324,7 @@ function syncPresetVendorSelection(fillModelAndLabel: boolean): void {
   if (fillModelAndLabel) {
     el<HTMLInputElement>('presetModelInput').value = info.default_model;
     el<HTMLInputElement>('presetLabelInput').value = tDynamic(currentLang, `vendor_${info.vendor}`, info.label);
+    prefillPriceInputs(info.default_model);
   }
 }
 
@@ -1138,6 +1363,7 @@ function openApiModal(prov: ProviderItem | null): void {
       el<HTMLInputElement>('customCommandInput').value = [prov.command, ...(prov.args_template || [])].filter(Boolean).join(' ');
       el<HTMLInputElement>('customSecretInput').value = '';
     }
+    prefillPriceInputs(prov.model || '');
   } else {
     el<HTMLHeadingElement>('apiModalTitle').textContent = t(currentLang, 'apiModalAdd');
     delBtn.style.display = 'none';
@@ -1294,11 +1520,24 @@ async function saveModalApi(): Promise<void> {
     };
   }
 
+  const rawIn = el<HTMLInputElement>('priceInputPer1M').value.trim();
+  const rawCr = el<HTMLInputElement>('priceCachePer1M').value.trim();
+  const rawOut = el<HTMLInputElement>('priceOutputPer1M').value.trim();
+  const modelPrice = (rawIn !== '' || rawCr !== '' || rawOut !== '')
+    ? {
+        currency: 'USD',
+        input_per_1m: rawIn !== '' ? Math.max(0, Number(rawIn)) : 0,
+        cache_read_per_1m: rawCr !== '' ? Math.max(0, Number(rawCr)) : 0,
+        output_per_1m: rawOut !== '' ? Math.max(0, Number(rawOut)) : 0,
+      }
+    : null;
+
   setToast('apiModalToast', t(currentLang, 'saving'));
   const data = await callAppTool<DashboardState>('app_upsert_provider', {
     provider_id: providerId,
     config,
     api_key: apiKey || null,
+    model_price: modelPrice,
   }, 'apiModalToast');
 
   if (data) {
@@ -1436,6 +1675,31 @@ async function switchProvider(providerId: string): Promise<void> {
   }
 }
 
+async function toggleFallbackProvider(providerId: string, modelLabel: string, currentlyFallback: boolean): Promise<void> {
+  const nextId = currentlyFallback ? '' : providerId;
+  const data = await callAppTool<DashboardState>('app_set_fallback_provider', { provider_id: nextId }, 'providerToast');
+  if (data) {
+    renderAll(data);
+    setLocalizedToast(
+      'providerToast',
+      (lang) => (nextId ? t(lang, 'toastFallbackSet', { model: modelLabel }) : t(lang, 'toastFallbackCleared')),
+      'ok',
+    );
+  }
+}
+
+async function updateRoleProvider(role: string, providerId: string): Promise<void> {
+  const data = await callAppTool<DashboardState>(
+    'app_set_role_provider',
+    { role, provider_id: providerId },
+    'providerToast',
+  );
+  if (data) {
+    renderAll(data);
+    setLocalizedToast('providerToast', (lang) => t(lang, 'toastRoleRouted', { role }), 'ok');
+  }
+}
+
 async function removeProviderFromModal(): Promise<void> {
   if (!modalEditId) return;
   const target = modalEditId;
@@ -1518,7 +1782,9 @@ function setupListeners(): void {
     if (ev.target === el<HTMLDivElement>('settingsModalBackdrop')) closeSettingsModal();
   });
   el<HTMLButtonElement>('settingsModalSaveBtn').addEventListener('click', () => void saveSettingsModal());
-  el<HTMLButtonElement>('runEnvTestBtn').addEventListener('click', () => void runEnvTestInSettings());
+  el<HTMLButtonElement>('runEnvTestBtn').addEventListener('click', () => void runEnvTestInSettings(false));
+  el<HTMLButtonElement>('runLiveTestBtn').addEventListener('click', () => void runEnvTestInSettings(true));
+  el<HTMLButtonElement>('syncPricingBtn').addEventListener('click', () => void syncPricingInSettings());
   el<HTMLButtonElement>('openConfigBtn').addEventListener('click', () => void openConfigFileFromSettings());
   el<HTMLButtonElement>('openDebugLogBtn').addEventListener('click', () => void openDebugLogFromSettings());
 

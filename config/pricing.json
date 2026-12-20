@@ -1,8 +1,8 @@
 {
   "display_currency": "CNY",
-  "usd_to_cny": 6.6806,
+  "usd_to_cny": 6.7103,
   "rate_source": "https://open.er-api.com/v6/latest/USD",
-  "rate_updated_at": "2026-12-05T22:17:13+08:00",
+  "rate_updated_at": "2026-12-19T22:56:45+08:00",
   "pricing_source": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
   "pricing_updated_at": "2026-12-01T22:38:35+08:00",
   "models": {
@@ -27,12 +27,26 @@
       "cache_write_per_1m": 0.0,
       "output_per_1m": 0.42
     },
+    "deepseek-v3": {
+      "currency": "USD",
+      "input_per_1m": 0.28,
+      "cache_read_per_1m": 0.028,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 0.42
+    },
     "gpt-4o-mini": {
       "currency": "USD",
       "input_per_1m": 0.15,
       "cache_read_per_1m": 0.075,
       "cache_write_per_1m": 0.0,
       "output_per_1m": 0.6
+    },
+    "gpt-4o": {
+      "currency": "USD",
+      "input_per_1m": 2.5,
+      "cache_read_per_1m": 1.25,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 10.0
     },
     "o4-mini": {
       "currency": "USD",
@@ -47,20 +61,6 @@
       "cache_read_per_1m": 0.3,
       "cache_write_per_1m": 3.75,
       "output_per_1m": 15.0
-    },
-    "_default": {
-      "currency": "USD",
-      "input_per_1m": 0.3,
-      "cache_read_per_1m": 0.03,
-      "cache_write_per_1m": 0.0,
-      "output_per_1m": 1.2
-    },
-    "gpt-4o": {
-      "currency": "USD",
-      "input_per_1m": 2.5,
-      "cache_read_per_1m": 1.25,
-      "cache_write_per_1m": 0.0,
-      "output_per_1m": 10.0
     },
     "gemini-2.5-flash": {
       "currency": "USD",
@@ -89,6 +89,48 @@
       "cache_read_per_1m": 0.0,
       "cache_write_per_1m": 0.0,
       "output_per_1m": 6.4
+    },
+    "grok-3-mini": {
+      "currency": "USD",
+      "input_per_1m": 0.3,
+      "cache_read_per_1m": 0.075,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 0.5
+    },
+    "llama-3.3-70b-versatile": {
+      "currency": "USD",
+      "input_per_1m": 0.59,
+      "cache_read_per_1m": 0.0,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 0.79
+    },
+    "kimi-k2": {
+      "currency": "USD",
+      "input_per_1m": 0.6,
+      "cache_read_per_1m": 0.15,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 2.5
+    },
+    "glm-4-plus": {
+      "currency": "USD",
+      "input_per_1m": 0.7,
+      "cache_read_per_1m": 0.0,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 0.7
+    },
+    "doubao-1-5-pro": {
+      "currency": "USD",
+      "input_per_1m": 0.11,
+      "cache_read_per_1m": 0.0,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 0.28
+    },
+    "_default": {
+      "currency": "USD",
+      "input_per_1m": 0.3,
+      "cache_read_per_1m": 0.03,
+      "cache_write_per_1m": 0.0,
+      "output_per_1m": 1.2
     }
   }
 }

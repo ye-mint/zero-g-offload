@@ -10,6 +10,19 @@ from pathlib import Path
 from typing import Iterator
 
 
+def ensure_log_dir(log_dir: Path) -> Path:
+    """Create log_dir and auto-drop a self-ignoring .gitignore inside .zero-g-logs/."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    if log_dir.name == ".zero-g-logs":
+        gi_path = log_dir / ".gitignore"
+        if not gi_path.exists():
+            try:
+                gi_path.write_text("*\n", encoding="utf-8")
+            except OSError:
+                pass
+    return log_dir
+
+
 def atomic_write_text(
     path: Path,
     text: str,
