@@ -510,12 +510,21 @@ def list_providers_with_status(
     return active, items
 
 
+def codex_server_config() -> dict[str, Any]:
+    """Use this Python environment and the existing installation for both Codex entrypoints."""
+    return {
+        "command": Path(sys.executable).as_posix(),
+        "args": ["-B", "-X", "utf8", (FRAMEWORK_ROOT / "mcp_server/server.py").as_posix()],
+    }
+
+
 def build_mcp_client_configs() -> dict[str, Any]:
     """Generate ready-to-copy MCP and ACP client snippets for external host agents."""
     server_script = str((FRAMEWORK_ROOT / "mcp_server" / "server.py").resolve())
     acp_script = str((FRAMEWORK_ROOT / "acp_server" / "server.py").resolve())
     delegate_script = str((FRAMEWORK_ROOT / "scripts" / "zero_g_offload.py").resolve())
     python_exe = sys.executable
+    codex = codex_server_config()
 
     standard_mcp_entry = {
         "command": python_exe,
@@ -549,12 +558,12 @@ def build_mcp_client_configs() -> dict[str, Any]:
                 },
             },
             "codex": {
-                "title": "OpenAI Codex (~/.codex/config.toml)",
-                "note": "在 Codex 配置中添加以下 TOML 段即可接入同一 MCP 服务。",
+                "title": "OpenAI Codex",
+                "note": "在安装目录运行 python scripts/install_codex.py 安装插件和技能。仅需 MCP 时，可将下方 TOML 写入 ~/.codex/config.toml。两种方式任选一种。",
                 "toml": (
                     '[mcp_servers.zero_g_offload]\n'
-                    f'command = "{python_exe.replace(chr(92), "/")}"\n'
-                    f'args = ["{server_script.replace(chr(92), "/")}"]\n'
+                    f'command = {json.dumps(codex["command"], ensure_ascii=False)}\n'
+                    f'args = {json.dumps(codex["args"], ensure_ascii=False)}\n'
                 ),
             },
             "acp": {

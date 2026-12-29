@@ -12,7 +12,11 @@ import os
 import sys
 import threading
 import uuid
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +42,7 @@ from zero_g_offload.config import (  # noqa: E402
     load_roles,
 )
 from zero_g_offload.debug_log import debug_log  # noqa: E402
-from zero_g_offload.io_utils import atomic_write_text, file_lock  # noqa: E402
+from zero_g_offload.io_utils import CancellationEvent, atomic_write_text, file_lock  # noqa: E402
 from zero_g_offload.policy_guard import evaluate_policy_guard  # noqa: E402
 from zero_g_offload.pricing import calculate_cost, load_pricing  # noqa: E402
 from zero_g_offload.prompts import build_prompt  # noqa: E402
@@ -51,8 +55,8 @@ from zero_g_offload.providers import (  # noqa: E402
 from zero_g_offload.telemetry import (  # noqa: E402
     append_usage_record,
     detect_conversation_meta,
-    load_usage_records,
-    summarize_usage,
+    load_today_usage,
+    load_usage_summary,
 )
 
 ACP_PROTOCOL_VERSION = 1
@@ -81,13 +85,17 @@ def _extract_prompt_text(params: dict[str, Any]) -> str:
     return str(params.get("task") or "").strip()
 
 
+def _cancelled_prompt() -> dict[str, str]:
+    return {"stopReason": "cancelled", "status": "cancelled", "error_code": "SUBAGENT_CANCELLED"}
+
+
 class AcpDispatcher:
     """Stateful JSON-RPC 2.0 request handler for ACP clients with persisted sessions."""
 
     def __init__(self, sessions_file: Path | None = None) -> None:
         self._explicit_sessions_file = sessions_file
         self._lock = threading.Lock()
-        self._cancel_events: dict[str, threading.Event] = {}
+        self._cancel_events: dict[str, deque[threading.Event]] = {}
         self.sessions: dict[str, dict[str, Any]] = self._load_sessions()
 
     def _sessions_path(self) -> Path:
@@ -120,32 +128,60 @@ class AcpDispatcher:
             atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
-        req_id = req.get("id")
+        run = self.prepare_request(req)
+        return run()
+
+    def prepare_request(self, req: dict[str, Any]) -> Callable[[], dict[str, Any] | None]:
+        """Register each turn before reading the next line, including an immediate cancel."""
         method = str(req.get("method") or "")
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        cancel_event = None
+        if method == "session/prompt":
+            cancel_event = CancellationEvent()
+            sid = str(params.get("sessionId") or "").strip()
+            if sid:
+                with self._lock:
+                    self._cancel_events.setdefault(sid, deque()).append(cancel_event)
+        return partial(self._handle_request, req.get("id"), method, params, cancel_event)
 
+    def _handle_request(
+        self,
+        req_id: Any,
+        method: str,
+        params: dict[str, Any],
+        cancel_event: threading.Event | None,
+    ) -> dict[str, Any] | None:
         try:
-            result = self._dispatch(method, params)
+            if cancel_event is None:
+                result = self._dispatch(method, params)
+            else:
+                result = self._run_session_prompt(params, cancel_event)
             if req_id is None:
                 return None
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
-        except ValueError as exc:
-            if req_id is None:
-                return None
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32602, "message": str(exc)},
-            }
         except Exception as exc:  # noqa: BLE001
-            debug_log("acp", "rpc_error", {"method": method, "error": str(exc)})
+            cancelled = cancel_event is not None and cancel_event.is_set()
+            if not cancelled and not isinstance(exc, ValueError):
+                debug_log("acp", "rpc_error", {"method": method, "error": str(exc)})
             if req_id is None:
                 return None
+            if cancelled:
+                return {"jsonrpc": "2.0", "id": req_id, "result": _cancelled_prompt()}
+            code = -32602 if isinstance(exc, ValueError) else -32603
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32603, "message": str(exc)},
+                "error": {"code": code, "message": str(exc)},
             }
+        finally:
+            if cancel_event is not None:
+                sid = str(params.get("sessionId") or "").strip()
+                if sid:
+                    with self._lock:
+                        pending = self._cancel_events[sid]
+                        pending.remove(cancel_event)
+                        if not pending:
+                            del self._cancel_events[sid]
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "initialize":
@@ -204,10 +240,10 @@ class AcpDispatcher:
             if not sid:
                 raise ValueError("Missing sessionId")
             with self._lock:
-                ev = self._cancel_events.get(sid)
-                if ev is not None:
-                    ev.set()
-            debug_log("acp", "session_cancel", {"sessionId": sid, "active": ev is not None})
+                pending = self._cancel_events.get(sid)
+                if pending:
+                    pending[0].set()
+            debug_log("acp", "session_cancel", {"sessionId": sid, "active": pending is not None})
             return {"cancelled": True, "sessionId": sid}
 
         if method == "zero_g/status":
@@ -218,8 +254,7 @@ class AcpDispatcher:
             return load_policy()
 
         if method == "zero_g/usage":
-            pricing_cfg = load_pricing()
-            return summarize_usage(load_usage_records(), pricing_cfg=pricing_cfg)
+            return load_usage_summary()
 
         if method == "zero_g/providers":
             env, _src, _env_path = load_env_vars()
@@ -233,9 +268,6 @@ class AcpDispatcher:
 
         if method == "zero_g/preflight":
             return self._run_preflight(params)
-
-        if method == "session/prompt":
-            return self._run_session_prompt(params)
 
         raise ValueError(f"Method not found: {method}")
 
@@ -260,7 +292,7 @@ class AcpDispatcher:
         task_text = _extract_prompt_text(params)
 
         pricing_cfg = load_pricing()
-        today_summary = summarize_usage(load_usage_records(), pricing_cfg=pricing_cfg)["today"]
+        today_summary = load_today_usage(pricing_cfg=pricing_cfg)
         policy_block = evaluate_policy_guard(
             policy,
             today_summary,
@@ -297,8 +329,10 @@ class AcpDispatcher:
             "provider_health": provider_health,
         }
 
-    def _run_session_prompt(self, params: dict[str, Any]) -> dict[str, Any]:
-        sid = str(params.get("sessionId") or "")
+    def _run_session_prompt(self, params: dict[str, Any], cancel_event: threading.Event) -> dict[str, Any]:
+        sid = str(params.get("sessionId") or "").strip()
+        if cancel_event.is_set():
+            return _cancelled_prompt()
         with self._lock:
             if sid and sid not in self.sessions:
                 self.sessions = self._load_sessions()
@@ -333,7 +367,7 @@ class AcpDispatcher:
         is_resume = bool(sess.get("subagent_session_id"))
 
         pricing_cfg = load_pricing()
-        today_summary = summarize_usage(load_usage_records(), pricing_cfg=pricing_cfg)["today"]
+        today_summary = load_today_usage(pricing_cfg=pricing_cfg)
         policy_block = evaluate_policy_guard(
             policy,
             today_summary,
@@ -375,10 +409,6 @@ class AcpDispatcher:
             raw_prompt=raw_prompt,
             mode=mode,
         )
-        cancel_event = threading.Event()
-        if sid:
-            with self._lock:
-                self._cancel_events[sid] = cancel_event
         req = ExecutionRequest(
             workdir=workdir,
             prompt=prompt,
@@ -397,30 +427,25 @@ class AcpDispatcher:
             role_cfg=dict(role_cfg),
             raw_prompt=raw_prompt,
         )
+        if cancel_event.is_set():
+            return _cancelled_prompt()
         debug_log("acp", "session_prompt_start", {"sessionId": sid, "provider": provider_id, "model": model_name})
-        failover_from: str | None = None
-        try:
-            exec_res = adapter.execute(req, provider_cfg, env)
-            exec_res, provider_id, provider_cfg, failover_from = try_failover_execute(
-                exec_result=exec_res,
-                req=req,
-                provider_id=provider_id,
-                provider_cfg=provider_cfg,
-                env=env,
-                is_resume=is_resume,
-                explicit_model=params.get("model"),
-                fallback_override=params.get("fallback_provider"),
-                cancel_event=cancel_event,
-                component="acp",
-            )
-            if failover_from:
-                model_name = str(provider_cfg.get("model") or model_name)
-                is_local_free = is_local_free_provider(provider_cfg, provider_id)
-        finally:
-            if sid:
-                with self._lock:
-                    if self._cancel_events.get(sid) is cancel_event:
-                        del self._cancel_events[sid]
+        exec_res = adapter.execute(req, provider_cfg, env)
+        exec_res, provider_id, provider_cfg, failover_from = try_failover_execute(
+            exec_result=exec_res,
+            req=req,
+            provider_id=provider_id,
+            provider_cfg=provider_cfg,
+            env=env,
+            is_resume=is_resume,
+            explicit_model=params.get("model"),
+            fallback_override=params.get("fallback_provider"),
+            cancel_event=cancel_event,
+            component="acp",
+        )
+        if failover_from:
+            model_name = str(provider_cfg.get("model") or model_name)
+            is_local_free = is_local_free_provider(provider_cfg, provider_id)
 
         res_dict = exec_res.to_dict()
         cost_info = calculate_cost(
@@ -470,7 +495,7 @@ class AcpDispatcher:
             append_usage_record(rec)
 
         resp: dict[str, Any] = {
-            "stopReason": "end_turn" if res_dict["status"] == "ok" else "error",
+            "stopReason": {"ok": "end_turn", "cancelled": "cancelled"}.get(res_dict["status"], "error"),
             "output": res_dict.get("final_message", ""),
             "status": res_dict["status"],
             "provider_id": provider_id,
@@ -493,22 +518,35 @@ def run_stdio_loop() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     dispatcher = AcpDispatcher()
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
-            err_resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-            sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-            continue
-        if isinstance(payload, dict):
-            resp = dispatcher.handle_request(payload)
-            if resp is not None:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+    output_lock = threading.Lock()
+
+    def send(response: dict[str, Any] | None) -> None:
+        if response is not None:
+            line = json.dumps(response, ensure_ascii=False) + "\n"
+            with output_lock:
+                sys.stdout.write(line)
                 sys.stdout.flush()
+
+    def respond(run: Callable[[], dict[str, Any] | None]) -> None:
+        send(run())
+
+    # Keep prompts and session mutations in wire order. Only cancellation bypasses the queue.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for raw_line in sys.stdin:
+            if not raw_line.strip():
+                continue
+            try:
+                payload = json.loads(raw_line)
+            except json.JSONDecodeError:
+                error = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+                worker.submit(send, error)
+                continue
+            if isinstance(payload, dict):
+                run = dispatcher.prepare_request(payload)
+                if payload.get("method") == "session/cancel":
+                    respond(run)
+                else:
+                    worker.submit(respond, run)
 
 
 if __name__ == "__main__":

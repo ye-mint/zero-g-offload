@@ -117,5 +117,7 @@ Write-Host ""
 Write-Host "Installation complete!" -ForegroundColor Green
 Write-Host " - Plugin path : $resolvedDst"
 Write-Host " - Config file : $(Join-Path $resolvedDst 'config\settings.jsonc')"
-Write-Host " - Export MCP/ACP snippets for other clients:"
-Write-Host '   python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" export-mcp-config --host all'
+Write-Host " - To connect Codex, run the following command"
+Write-Host ('   python "{0}"' -f (Join-Path $resolvedDst 'scripts\install_codex.py'))
+Write-Host " - To export MCP/ACP snippets for other clients, run"
+Write-Host ('   python "{0}" export-mcp-config --host all' -f $delegateScript)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +127,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+@lru_cache(maxsize=1)
 def strip_jsonc_comments(text: str) -> str:
     """Strip // comments, /* */ comments, and trailing commas from JSONC without disturbing string literals."""
     out: list[str] = []
@@ -670,6 +673,33 @@ def apply_policy_preset(
         "idle_timeout_sec": preset["idle_timeout_sec"],
     }
     return save_policy(updated, config_dir=config_dir, policy_file=policy_file)
+
+
+_DSH_HEALTH_TTL = 60.0  # Four default dashboard polls, with a file check on every hit.
+_DSH_HEALTH_CACHE: tuple[tuple[str, ...], float, str] | None = None
+
+
+def resolve_dsh_for_health(env: dict[str, str]) -> str | None:
+    """Reuse a working binary for short-lived status polls. Execution always searches afresh."""
+    global _DSH_HEALTH_CACHE
+    if env.get("DSH_BIN", "").strip():
+        return resolve_dsh_binary(env)
+
+    key = (
+        env.get("PATH", os.environ.get("PATH", os.defpath)),
+        os.environ.get("PATHEXT", ""),
+        env.get("LOCALAPPDATA", ""),
+        os.getcwd(),
+    )
+    cached = _DSH_HEALTH_CACHE
+    if cached and cached[0] == key and time.monotonic() < cached[1]:
+        binary = cached[2]
+        if os.path.isfile(binary) and os.access(binary, os.X_OK):
+            return binary
+
+    binary = resolve_dsh_binary(env)
+    _DSH_HEALTH_CACHE = (key, time.monotonic() + _DSH_HEALTH_TTL, binary) if binary else None
+    return binary
 
 
 def resolve_dsh_binary(env: dict[str, str] | None = None) -> str | None:

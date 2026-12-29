@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,9 @@ class SandboxContext:
         self.allowed_roots = [self.workdir, *extras]
         self.env = dict(env or os.environ)
         self.cancel_event = cancel_event
+
+    def cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
 
     def resolve_path(self, raw_path: str, *, for_write: bool) -> Path:
         clean = (raw_path or ".").strip() or "."
@@ -207,6 +211,23 @@ def _tool_read_file(ctx: SandboxContext, args: dict[str, Any]) -> str:
     return _truncate_chars(header + "\n" + "\n".join(numbered), _MAX_READ_CHARS)
 
 
+def _grep_files(ctx: SandboxContext, target: Path) -> Iterator[Path]:
+    """Walk lazily so cancellation and the hit limit stop directory traversal."""
+    if target.is_file():
+        yield target
+        return
+    for root_str, dirnames, filenames in os.walk(target):
+        if ctx.cancelled():
+            return
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        root_path = Path(root_str)
+        for fname in sorted(filenames):
+            lower = fname.lower()
+            if (lower == ".env" or lower.startswith(".env.")) and lower != ".env.example":
+                continue
+            yield root_path / fname
+
+
 def _tool_grep_search(ctx: SandboxContext, args: dict[str, Any]) -> str:
     pattern = str(args.get("pattern") or "")
     if not pattern:
@@ -220,21 +241,10 @@ def _tool_grep_search(ctx: SandboxContext, args: dict[str, Any]) -> str:
     except re.error:
         regex = re.compile(re.escape(pattern))
 
-    files: list[Path] = []
-    if target.is_file():
-        files = [target]
-    else:
-        for root_str, dirnames, filenames in os.walk(target):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
-            root_path = Path(root_str)
-            for fname in sorted(filenames):
-                fl = fname.lower()
-                if (fl == ".env" or fl.startswith(".env.")) and fl != ".env.example":
-                    continue
-                files.append(root_path / fname)
-
     hits: list[str] = []
-    for fpath in files:
+    for fpath in _grep_files(ctx, target):
+        if ctx.cancelled():
+            return "Cancelled"
         try:
             safe_file = ctx.resolve_path(str(fpath), for_write=False)
         except PermissionError:
@@ -320,6 +330,8 @@ def execute_sandbox_tool(
     raw_arguments: str | dict[str, Any] | None,
 ) -> str:
     """Safely parse arguments and run a single mode-sandboxed tool call."""
+    if ctx.cancelled():
+        return "Cancelled"
     if isinstance(raw_arguments, dict):
         args = raw_arguments
     elif isinstance(raw_arguments, str) and raw_arguments.strip():

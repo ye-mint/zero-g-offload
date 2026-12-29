@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -19,11 +20,21 @@ from .io_utils import ensure_log_dir
 def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     """Terminate the subprocess and its descendants cleanly across platforms."""
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            capture_output=True,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    elif os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
     try:
         proc.kill()
     except OSError:
@@ -47,6 +58,8 @@ def run_process_with_idle_timeout(
     Returns (exit_code, raw_stdout, raw_stderr, timeout_reason) where timeout_reason
     is None, 'total', 'idle', or 'cancelled'.
     """
+    if cancel_event is not None and cancel_event.is_set():
+        return -1, "", "", "cancelled"
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -55,18 +68,23 @@ def run_process_with_idle_timeout(
         cwd=str(cwd),
         env=env,
         bufsize=0,
+        start_new_session=os.name == "posix",
     )
 
-    if proc.stdin is not None:
+    def _feed_stdin() -> None:
+        # A full pipe must not block the timeout monitor or the stdout/stderr pumps.
+        if proc.stdin is None:
+            return
         try:
-            proc.stdin.write(input_bytes)
+            with proc.stdin:
+                remaining = memoryview(input_bytes)
+                while remaining:
+                    written = proc.stdin.write(remaining)
+                    if not written:
+                        break
+                    remaining = remaining[written:]
         except OSError:
             pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
 
     started = time.monotonic()
     last_activity = started
@@ -74,7 +92,7 @@ def run_process_with_idle_timeout(
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
 
-    def _emit_line(cb: Any, line_bytes: bytes) -> None:
+    def _emit_line(cb: Any, line_bytes: bytearray) -> None:
         if cb is None:
             return
         text = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -88,7 +106,7 @@ def run_process_with_idle_timeout(
         nonlocal last_activity
         if stream is None:
             return
-        pending = b""
+        pending = bytearray()
         try:
             while True:
                 chunk = stream.read(4096)
@@ -98,10 +116,11 @@ def run_process_with_idle_timeout(
                     target.append(chunk)
                     last_activity = time.monotonic()
                 if line_cb is not None:
-                    pending += chunk
-                    while b"\n" in pending:
-                        raw_line, pending = pending.split(b"\n", 1)
-                        _emit_line(line_cb, raw_line)
+                    for fragment in chunk.splitlines(keepends=True):
+                        pending.extend(fragment)
+                        if fragment.endswith(b"\n"):
+                            _emit_line(line_cb, pending)
+                            pending.clear()
             if line_cb is not None and pending:
                 _emit_line(line_cb, pending)
         except OSError:
@@ -114,8 +133,10 @@ def run_process_with_idle_timeout(
 
     t_out = threading.Thread(target=_pump, args=(proc.stdout, out_chunks, on_stdout_line), daemon=True)
     t_err = threading.Thread(target=_pump, args=(proc.stderr, err_chunks, on_stderr_line), daemon=True)
+    t_in = threading.Thread(target=_feed_stdin, daemon=True)
     t_out.start()
     t_err.start()
+    t_in.start()
 
     timeout_reason: str | None = None
     while proc.poll() is None:
@@ -135,12 +156,17 @@ def run_process_with_idle_timeout(
             timeout_reason = "idle"
             _kill_process_tree(proc)
             break
-        time.sleep(0.05)
+        if cancel_event is None:
+            time.sleep(0.05)
+        else:
+            cancel_event.wait(0.05)
 
     try:
         proc.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
+        proc.wait(timeout=2.0)
+    t_in.join(timeout=1.5)
     t_out.join(timeout=1.5)
     t_err.join(timeout=1.5)
 
@@ -390,7 +416,7 @@ def run_dsh_task(
         except OSError as exc:
             raw_stderr = str(exc)
 
-        timed_out = timeout_reason is not None
+        timed_out = timeout_reason in ("idle", "total")
         duration_sec = round(time.monotonic() - started, 2)
         if raw_stderr.strip():
             log_fh.write(json.dumps({"type": "delegate_stderr", "text": raw_stderr}, ensure_ascii=False) + "\n")

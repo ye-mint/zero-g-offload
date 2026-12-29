@@ -68,4 +68,5 @@ else
   echo "Zero-G Offload completely removed from: $TARGET_DIR"
 fi
 
-echo "[2/2] Reminder: If you registered Zero-G Offload in Claude Code (.mcp.json), Codex (~/.codex/config.toml), or Zed/ACP config, remove the 'zero-g-offload' entry manually."
+echo "[2/2] For the Codex plugin, run 'codex plugin remove zero-g-offload@zero-g-local' and 'codex plugin marketplace remove zero-g-local'."
+echo "For manual Codex MCP setup, run 'codex mcp remove zero_g_offload'. Remove any other client registrations separately."

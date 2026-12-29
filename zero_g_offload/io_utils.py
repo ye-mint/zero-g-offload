@@ -1,13 +1,42 @@
-"""Atomic file writes and cross-platform file locking helpers."""
+"""Cross-platform cancellation, atomic file writes and file locking helpers."""
 
 from __future__ import annotations
 
 import os
+import socket
 import threading
 import time
-from contextlib import contextmanager
+import weakref
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Iterator
+
+
+class CancellationEvent(threading.Event):
+    """Wake pending HTTP reads as well as workers waiting on the event."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._socket_lock = threading.RLock()
+        self._sockets: weakref.WeakSet[socket.socket] = weakref.WeakSet()
+
+    def watch_socket(self, connection: socket.socket) -> None:
+        with self._socket_lock:
+            if self.is_set():
+                raise InterruptedError("Request cancelled")
+            self._sockets.add(connection)
+
+    def set(self) -> None:
+        super().set()
+        with self._socket_lock:
+            for connection in list(self._sockets):
+                with suppress(OSError):
+                    socket.socket.shutdown(connection, socket.SHUT_RDWR)
+                if os.name == "nt" and connection.fileno() != -1:
+                    # Winsock may keep a pending read alive after shutdown. urllib's
+                    # response file also defers socket.close(), so close the handle now.
+                    with suppress(OSError):
+                        socket.close(connection.detach())
 
 
 def ensure_log_dir(log_dir: Path) -> Path:

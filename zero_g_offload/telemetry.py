@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import threading
 import time
+from collections import deque
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,8 +19,28 @@ from .config import resolve_telemetry_file
 from .io_utils import file_lock
 from .pricing import DEFAULT_USD_TO_CNY, calculate_cost, load_pricing
 
+
+@dataclass(frozen=True)
+class _LedgerSnapshot:
+    stat: os.stat_result
+    header: bytes
+    digest: bytes
+    records: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _SummaryCache:
+    records: list[dict[str, Any]]
+    day: str
+    period: str
+    pricing: dict[str, Any]
+    recent_limit: int
+    summary: dict[str, Any]
+
+
 _CACHE_LOCK = threading.RLock()
-_RECORDS_CACHE: dict[Path, tuple[int, int, int, bytes, int, list[dict[str, Any]]]] = {}
+_RECORDS_CACHE: dict[Path, _LedgerSnapshot] = {}
+_SUMMARY_CACHE: _SummaryCache | None = None
 _DIR_MARKER_CACHE: dict[Path, tuple[float, tuple[str, str] | None]] = {}
 _DIR_MARKER_TTL_SEC = 10.0
 _HEADER_BYTES = 128
@@ -206,70 +230,67 @@ def _parse_telemetry_line(line: str) -> dict[str, Any] | None:
     return obj
 
 
-def _clone_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{**rec, "usage": dict(rec["usage"])} for rec in records]
-
-
-def load_usage_records(telemetry_file: Path | str | None = None) -> list[dict[str, Any]]:
-    """Read all valid records from the global JSONL telemetry ledger with incremental caching."""
+def _usage_snapshot(telemetry_file: Path | str | None) -> list[dict[str, Any]]:
+    """Share a read-only snapshot internally. Appends publish a new list for cache invalidation."""
     target = resolve_telemetry_file(telemetry_file)
-    if not target.is_file():
+    with _CACHE_LOCK:
+        cached = _RECORDS_CACHE.get(target)
+    try:
+        with target.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            header = fh.read(min(st.st_size, _HEADER_BYTES))
+            if (
+                cached
+                and st.st_ino == cached.stat.st_ino
+                and st.st_size == cached.stat.st_size
+                and st.st_mtime_ns == cached.stat.st_mtime_ns
+                and st.st_ctime_ns == cached.stat.st_ctime_ns
+                and header == cached.header
+            ):
+                return cached.records
+
+            # A larger file with the same header may be an in-place rewrite.
+            # Verify the old bytes in bounded chunks before reusing parsed records.
+            fh.seek(0)
+            digest = hashlib.sha256()
+            offset = 0
+            records: list[dict[str, Any]] = []
+            if cached and st.st_size > cached.stat.st_size and header.startswith(cached.header):
+                remaining = cached.stat.st_size
+                while remaining:
+                    chunk = fh.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if not remaining and digest.digest() == cached.digest:
+                    offset = cached.stat.st_size
+                    records = list(cached.records)
+                else:
+                    fh.seek(0)
+                    digest = hashlib.sha256()
+            block = fh.read(st.st_size - offset)
+    except OSError:
         with _CACHE_LOCK:
             _RECORDS_CACHE.pop(target, None)
         return []
-    try:
-        st = target.stat()
-    except OSError:
-        return []
 
-    mtime_ns = st.st_mtime_ns
-    ctime_ns = st.st_ctime_ns
-    size = st.st_size
-    try:
-        with target.open("rb") as fh:
-            header = fh.read(_HEADER_BYTES)
-    except OSError:
-        return []
-
-    tail_to_parse: tuple[bytes, int, list[dict[str, Any]]] | None = None
-    with _CACHE_LOCK:
-        cached = _RECORDS_CACHE.get(target)
-        if cached is not None:
-            c_mtime, c_ctime, c_size, c_header, c_offset, c_records = cached
-            if c_mtime == mtime_ns and c_ctime == ctime_ns and c_size == size and c_header == header:
-                return _clone_records(c_records)
-            if size > c_size and c_header and header.startswith(c_header):
-                try:
-                    with target.open("rb") as fh:
-                        fh.seek(c_offset)
-                        tail_bytes = fh.read()
-                        new_offset = c_offset + len(tail_bytes)
-                    tail_to_parse = (tail_bytes, new_offset, list(c_records))
-                except OSError:
-                    tail_to_parse = None
-
-    if tail_to_parse is not None:
-        tail_bytes, new_offset, new_records = tail_to_parse
-        for raw_line in tail_bytes.decode("utf-8", errors="replace").splitlines():
-            parsed = _parse_telemetry_line(raw_line)
-            if parsed is not None:
-                new_records.append(parsed)
-        with _CACHE_LOCK:
-            _RECORDS_CACHE[target] = (mtime_ns, ctime_ns, size, header, new_offset, new_records)
-        return _clone_records(new_records)
-
-    try:
-        full_bytes = target.read_bytes()
-    except OSError:
-        return []
-    records: list[dict[str, Any]] = []
-    for raw_line in full_bytes.decode("utf-8", errors="replace").splitlines():
+    for raw_line in block.decode("utf-8", errors="replace").splitlines():
         parsed = _parse_telemetry_line(raw_line)
         if parsed is not None:
             records.append(parsed)
-    with _CACHE_LOCK:
-        _RECORDS_CACHE[target] = (mtime_ns, ctime_ns, size, header, len(full_bytes), records)
-    return _clone_records(records)
+    # Re-read an unfinished JSONL tail on the next poll, even if it split a UTF-8 character.
+    if offset + len(block) == st.st_size and (not block or block.endswith(b"\n")):
+        digest.update(block)
+        with _CACHE_LOCK:
+            if _RECORDS_CACHE.get(target) is cached:
+                _RECORDS_CACHE[target] = _LedgerSnapshot(st, header, digest.digest(), records)
+    return records
+
+
+def load_usage_records(telemetry_file: Path | str | None = None) -> list[dict[str, Any]]:
+    """Return independent records to callers that may edit them."""
+    return [{**rec, "usage": dict(rec["usage"])} for rec in _usage_snapshot(telemetry_file)]
 
 
 def _new_bucket(extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -352,6 +373,99 @@ def _week_keys(today_dt: date, count: int = 8) -> list[str]:
     return keys
 
 
+def _record_date(rec: dict[str, Any]) -> str:
+    return str(rec.get("date") or str(rec.get("timestamp", ""))[:10])
+
+
+def _record_pricing(rec: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    model = str(rec.get("model") or "deepseek-flash")
+    pid = str(rec.get("provider_id") or "deepseek-harness")
+    pid_lower = pid.strip().lower()
+    local = bool(rec.get("is_local_free")) or pid_lower == "ollama" or pid_lower.startswith("ollama-")
+    cost = calculate_cost(rec["usage"], model=model, pricing_cfg=cfg, is_local_free=local)
+    return pid, model, cost
+
+
+def load_today_usage(
+    telemetry_file: Path | str | None = None,
+    *,
+    pricing_cfg: dict[str, Any] | None = None,
+    today: str | None = None,
+) -> dict[str, Any]:
+    """Compute the quota bucket without pricing older calls or constructing dashboard views."""
+    cfg = pricing_cfg or load_pricing()
+    day = today or date.today().isoformat()
+    bucket = _new_bucket({"date": day})
+    for rec in _usage_snapshot(telemetry_file):
+        if _record_date(rec) == day:
+            _, _, cost_info = _record_pricing(rec, cfg)
+            _accumulate(bucket, rec, cost_info)
+    return _finalize_bucket_metrics(bucket)
+
+
+def _copy_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """Aggregate buckets contain scalars. Only the recent calls have nested usage and costs."""
+    result = {}
+    for key, value in summary.items():
+        if key == "recent":
+            result[key] = deepcopy(value)
+        elif isinstance(value, list):
+            result[key] = [bucket.copy() for bucket in value]
+        elif isinstance(value, dict):
+            result[key] = value.copy()
+        else:
+            result[key] = value
+    return result
+
+
+def _period_records(records: list[dict[str, Any]], period: str, day: str) -> list[dict[str, Any]]:
+    """Restrict the source for all breakdowns, including conversations and providers."""
+    if period == "all_time":
+        return records
+    if period == "today":
+        return [rec for rec in records if _record_date(rec) == day]
+    if period == "this_month":
+        return [rec for rec in records if _record_date(rec)[:7] == day[:7]]
+    if period == "this_week":
+        current = date.fromisoformat(day)
+        monday = current - timedelta(days=current.weekday())
+        days = {(monday + timedelta(days=i)).isoformat() for i in range(7)}
+        return [rec for rec in records if _record_date(rec) in days]
+    raise ValueError(f"Invalid usage period: {period}")
+
+
+def load_usage_summary(
+    telemetry_file: Path | str | None = None,
+    *,
+    pricing_cfg: dict[str, Any] | None = None,
+    today: str | None = None,
+    recent_limit: int = 25,
+    period: str = "all_time",
+) -> dict[str, Any]:
+    """Reuse the latest aggregation while the ledger, period, prices and detail level match."""
+    global _SUMMARY_CACHE
+    records = _usage_snapshot(telemetry_file)
+    cfg = pricing_cfg or load_pricing()
+    day = today or date.today().isoformat()
+    with _CACHE_LOCK:
+        cached = _SUMMARY_CACHE
+    if (
+        cached is not None
+        and cached.records is records
+        and cached.day == day
+        and cached.period == period
+        and cached.recent_limit == recent_limit
+        and cached.pricing == cfg
+    ):
+        return _copy_summary(cached.summary)
+    selected = _period_records(records, period, day)
+    summary = summarize_usage(selected, pricing_cfg=cfg, today=day, recent_limit=recent_limit)
+    entry = _SummaryCache(records, day, period, deepcopy(cfg), recent_limit, summary)
+    with _CACHE_LOCK:
+        _SUMMARY_CACHE = entry
+    return _copy_summary(summary)
+
+
 def summarize_usage(
     records: list[dict[str, Any]],
     *,
@@ -403,36 +517,29 @@ def summarize_usage(
     by_conv_map: dict[str, dict[str, Any]] = {}
     by_provider_map: dict[str, dict[str, Any]] = {}
 
-    enriched_records: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    recent: deque[tuple[dict[str, Any], dict[str, Any]]] = deque(maxlen=max(0, recent_limit))
+    week_by_date: dict[str, str | None] = {}
     for rec in records:
-        model = str(rec.get("model") or "deepseek-flash")
-        pid = str(rec.get("provider_id") or "deepseek-harness")
-        pid_lower = pid.strip().lower()
-        rec_local_free = bool(rec.get("is_local_free")) or pid_lower == "ollama" or pid_lower.startswith("ollama-")
-        cost_info = calculate_cost(
-            rec["usage"],
-            model=model,
-            pricing_cfg=cfg,
-            is_local_free=rec_local_free,
-        )
-        enriched_records.append((rec, cost_info))
+        pid, model, cost_info = _record_pricing(rec, cfg)
+        if recent_limit > 0:
+            recent.append((rec, cost_info))
 
         _accumulate(all_time_bucket, rec, cost_info)
 
-        rec_date_str = str(rec.get("date") or str(rec.get("timestamp", ""))[:10])
-        try:
-            rec_dt = datetime.strptime(rec_date_str, "%Y-%m-%d").date()
-        except ValueError:
-            rec_dt = None
+        rec_date_str = _record_date(rec)
+        if rec_date_str not in week_by_date:
+            try:
+                week_by_date[rec_date_str] = _iso_week_key(datetime.strptime(rec_date_str, "%Y-%m-%d").date())
+            except ValueError:
+                week_by_date[rec_date_str] = None
+        rec_week = week_by_date[rec_date_str]
 
         if rec_date_str == today_str:
             _accumulate(today_bucket, rec, cost_info)
-        if rec_dt is not None:
-            rec_week = _iso_week_key(rec_dt)
-            if rec_week == this_week_key:
-                _accumulate(week_bucket, rec, cost_info)
-            if rec_week in by_week_map:
-                _accumulate(by_week_map[rec_week], rec, cost_info)
+        if rec_week == this_week_key:
+            _accumulate(week_bucket, rec, cost_info)
+        if rec_week in by_week_map:
+            _accumulate(by_week_map[rec_week], rec, cost_info)
 
         rec_month = rec_date_str[:7]
         if rec_month == this_month_key:
@@ -444,29 +551,21 @@ def summarize_usage(
 
         cid = str(rec.get("conversation_id") or "default")
         clabel = str(rec.get("conversation_label") or cid)
-        conv_bucket = by_conv_map.setdefault(
-            cid,
-            _new_bucket(
-                {
-                    "conversation_id": cid,
-                    "conversation_label": clabel,
-                    "last_used_at": "",
-                }
-            ),
-        )
+        if cid not in by_conv_map:
+            by_conv_map[cid] = _new_bucket(
+                {"conversation_id": cid, "conversation_label": clabel, "last_used_at": ""}
+            )
+        conv_bucket = by_conv_map[cid]
         _accumulate(conv_bucket, rec, cost_info)
         ts = str(rec.get("timestamp") or "")
         if ts > conv_bucket["last_used_at"]:
             conv_bucket["last_used_at"] = ts
             conv_bucket["conversation_label"] = clabel
 
-        pid = str(rec.get("provider_id") or "deepseek-harness")
         prov_key = f"{pid}::{model}"
-        prov_bucket = by_provider_map.setdefault(
-            prov_key,
-            _new_bucket({"provider_id": pid, "model": model}),
-        )
-        _accumulate(prov_bucket, rec, cost_info)
+        if prov_key not in by_provider_map:
+            by_provider_map[prov_key] = _new_bucket({"provider_id": pid, "model": model})
+        _accumulate(by_provider_map[prov_key], rec, cost_info)
 
     by_conversation = []
     for item in by_conv_map.values():
@@ -493,7 +592,7 @@ def summarize_usage(
 
     recent_items: list[dict[str, Any]] = []
     if recent_limit > 0:
-        for rec, cost_info in reversed(enriched_records[-recent_limit:]):
+        for rec, cost_info in reversed(recent):
             log_file_str = str(rec.get("log_file") or "")
             log_uri_str = ""
             if log_file_str:

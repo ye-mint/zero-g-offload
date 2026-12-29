@@ -1,67 +1,42 @@
-# AGENT.md — Automated Installation Guide for AI Agents
+# Installing Zero-G Offload for a user
 
-> If a user asks you to install **Zero-G Offload**, follow these exact steps. This file is designed so any coding agent (Antigravity, Claude Code, Codex, Cursor, etc.) can complete setup reliably for a beginner user.
+Use the installation directory the user selected. If the user already runs Zero-G Offload in Antigravity, connect the same folder to Codex so the two clients share routing, limits, and the usage ledger. An existing installation normally lives at `~/.gemini/config/plugins/zero-g-offload`.
 
-## Safety Rules for the Installing Agent
+## Prepare the installation
 
-1. **NEVER read, print, log, or echo secret API key values** in your terminal output or chat replies.
-2. Always preserve existing `.env` and `data/` files if upgrading an existing installation.
-3. Ask the user for their API key only if `.env` does not already contain a non-empty key (or instruct them to fill it in the Dashboard UI after install).
+- Preserve existing `.env`, `config/`, and `data/` files. Keep API keys out of terminal output, prompts, commits and archives. Ask the user to configure a missing key locally in the dashboard or environment.
+- Run `python --version` and `python -c "import mcp"` with the chosen interpreter. Use Python 3.10 or later. If necessary, run `python -m pip install mcp` in the intended environment. Use `python3` where appropriate.
+- For a new Antigravity install, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` on Windows or `bash ./install.sh` on macOS or Linux. For Codex alone, a permanent extracted directory with the prebuilt dashboard is sufficient.
+- Run subsequent commands from the actual installation folder. Do not reinstall a working copy just to register another host.
 
-## Step 1: Verify Prerequisites
+## Register the requested host
 
-Run:
-```powershell
-python --version
-python -c "import mcp; print('mcp ok')"
-```
-If `mcp` is missing, install it:
-```powershell
-python -m pip install --upgrade mcp
-```
+### Codex
 
-## Step 2: Run the One-Click Installer
+Use a Codex CLI with `codex plugin` support.
 
-From the repository root, run the installer matching your OS:
-
-**Windows (PowerShell):**
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-*(Target default: `$env:USERPROFILE\.gemini\config\plugins\zero-g-offload`)*
-
-**macOS / Linux (Bash):**
-```bash
-chmod +x ./install.sh && ./install.sh
-```
-*(Target default: `$HOME/.gemini/config/plugins/zero-g-offload`)*
-
-If the user provided an API key and wants it written automatically during setup (still never echo it back):
-- Write `DEEPSEEK_API_KEY=<value>` (or the corresponding vendor env var such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`) into `<TargetDir>/.env`.
-
-## Step 3: Register with Your Host Framework
-
-Pick the block matching the host you are running inside:
-
-- **Antigravity**:
-  - Already auto-discovered at `%USERPROFILE%\.gemini\config\plugins\zero-g-offload\`.
-  - If Antigravity is currently running, refresh plugins/MCP (`subagent` server name: `zero-g-offload_monitor`).
-- **Claude Code / Generic MCP Host**:
-  - Run `python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" export-mcp-config --host claude-code` and merge the returned `mcpServers` JSON into `.mcp.json` or `~/.claude.json`.
-- **OpenAI Codex**:
-  - Run `python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" export-mcp-config --host codex` and append the returned TOML block to `~/.codex/config.toml`.
-- **Zed / JetBrains / ACP Hosts**:
-  - Run `python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" export-mcp-config --host acp` and add the `agent_servers` entry (`acp_server/server.py`).
-
-## Step 4: Verify Installation
-
-Run both verification checks:
-```powershell
-python "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/scripts/zero_g_offload.py" doctor
-python -m unittest discover -s "$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/tests" -v
+```sh
+python scripts/install_codex.py
+python scripts/install_codex.py --check
 ```
 
-When complete, tell the user:
-1. Installation path (`<TargetDir>`).
-2. Whether `doctor` reported `"ready": true` or if they just need to open the **Zero-G Offload** dashboard (`open_dashboard`) and paste their API key inside **Model Management**.
-3. How to open **Settings (`⚙`)** to switch UI language (`zh-CN` / `zh-TW` / `en-US`) or customize **Context Load Trigger %** (`context_load_threshold_pct`).
+The local plugin is `zero-g-offload@zero-g-local`. It registers the skill and the `zero_g_offload` MCP service. Rerun the installer after upgrading or switching interpreters. If the script reports an existing manual service or another marketplace, inspect that configuration and preserve the user's registrations.
+
+For MCP-only setups, `python scripts/zero_g_offload.py export-mcp-config --host codex` returns a JSON object with a `toml` field. Merge the decoded TOML into `~/.codex/config.toml` only when the same service is absent. Avoid registering the same service twice.
+
+### Other clients
+
+- Antigravity loads `mcp_config.json`. Restart the plugin's `monitor` service after an update when it is idle.
+- For Claude Code or a standard MCP client, run `python scripts/zero_g_offload.py export-mcp-config --host claude-code` and merge the server entry into the client's configuration.
+- For ACP clients, run `python scripts/zero_g_offload.py export-mcp-config --host acp` and use the exported `agent_servers` entry.
+
+## Verify
+
+```sh
+python scripts/zero_g_offload.py doctor
+python scripts/zero_g_offload.py run --workdir . --role researcher --mode read-only --task "Verify routing" --dry-run
+```
+
+From a source checkout, run `python -m unittest discover -s tests -v`. In a new host session, check `get_offload_status` and `get_usage_summary`. Hosts supporting MCP Apps can also use `open_dashboard`. A live model request may incur charges and is unnecessary for a registration check.
+
+Report the installation path, host registration, provider readiness, and any outstanding configuration. In the dashboard, **Model Management** configures providers and **Settings** controls language and refresh behavior. Thresholds are in the custom policy dialog.

@@ -1,244 +1,140 @@
-**English** | [简体中文](README.zh_CN.md)
+**English** · [简体中文](README.zh_CN.md)
 
 # AGY Zero-G Offload · Subagent Router
 
-**Lift heavy coding weight off your primary agent.**  
-Zero-G Offload is a rule-governed subagent delegation engine, context-load governor, dual-currency cost accountant, and interactive MCP App dashboard for **Antigravity**, **Claude Code**, **OpenAI Codex**, **Zed / JetBrains (ACP)**, **DeepSeek Harness**, **WorkBuddy**, and CLI workflows.
+Delegate a codebase survey, a refactor, or a test run to a configured agent. Check the provider, quota, and estimated cost before starting the next task. Codex and Antigravity can use the same local installation and usage history.
 
-[![Release](https://img.shields.io/badge/Release-v3.4.1-6366f1)](https://github.com/ye-mint/zero-g-offload/releases)
-[![Protocols](https://img.shields.io/badge/Protocols-MCP%20%7C%20ACP%20%7C%20CLI-3b82f6)](#multi-framework-compatibility)
-[![UI Languages](https://img.shields.io/badge/i18n-zh--CN%20%7C%20zh--TW%20%7C%20en--US-10b981)](#interactive-dashboard)
-[![Changelog](https://img.shields.io/badge/Docs-Changelog-0ea5e9)](CHANGELOG.md)
-[![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v3.4.4c-6366f1)](https://github.com/ye-mint/zero-g-offload/releases/tag/v3.4.4c)
+[![CI](https://github.com/ye-mint/zero-g-offload/actions/workflows/ci.yml/badge.svg)](https://github.com/ye-mint/zero-g-offload/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT-22a06b)](LICENSE)
 
-<p align="center">
-  <img src="assets/dashboard-overview.png" alt="Zero-G Offload Control Panel Overview" width="880" />
-  <br />
-  <sub><b>Figure 1:</b> Unified Control Panel — real-time KPIs, activity heatmap, conversation cost ledger, model management, and policy presets.</sub>
-</p>
+[Install](#install) · [Codex](#codex) · [Quick check](#quick-check) · [Routing and limits](#routing-and-limits) · [Changelog](CHANGELOG.md) · [Contributors](#contributors)
 
 <p align="center">
-  <img src="assets/custom-policy-modal.png" alt="Zero-G Offload Custom Policy Configuration" width="520" />
-  <br />
-  <sub><b>Figure 2:</b> Custom Policy Configuration — mutually exclusive Autonomous vs. Custom Thresholds toggle, duration/idle circuit breakers, and 4-option permission control.</sub>
+  <img src="assets/dashboard-overview.png" alt="Zero-G Offload dashboard with daily cost, remaining quota, activity, conversations, and model settings" width="880" />
 </p>
 
----
+## What's new in v3.4.4c
 
-## What It Solves (Why Opt-In Offloading > Forced Hijacking)
+Starting with v3.4.4c, OpenAI Codex takes over from Google Gemini as the project's code optimization assistant.
 
-Frontier reasoning agents burn through primary context windows and expensive output tokens quickly when asked to survey large directories, perform multi-file refactors, or run iterative compile/test-fix loops. Conversely, **blindly hijacking every user turn into a subagent** breaks interactive conversation quality and adds latency to small questions.
+- Install a local Codex plugin with a skill and MCP tools from an existing Zero-G Offload folder.
+- Cancel a running ACP turn while a CLI process or an established HTTP request is waiting for a response. The next turn can use the same session.
+- Refresh the dashboard without rebuilding unchanged usage totals or repeatedly scanning the executable search path. Provider and conversation breakdowns now follow the requested period.
+- Keep automatic exchange-rate updates in `data/exchange_rate.json`. Opening the dashboard leaves your tracked pricing catalog untouched.
 
-Zero-G Offload uses **cooperative, rule-governed routing**:
+## Install
 
-1. **Primary-Agent Autonomy**: The primary agent evaluates each task against [`config/settings.jsonc`](config/settings.jsonc) and [`rules/AGENTS.md`](rules/AGENTS.md). Small Q&A, single-file tweaks, and reviews stay on the primary agent; multi-file implementations, codebase surveys, and test loops are routed to the active subagent.
-2. **Context Isolation & Token Savings**: Subagent intermediate logs and tool iterations execute in isolated state (`.zero-g-state.json` / `.zero-g-logs/`) and return only structured JSON summaries to the primary agent.
-3. **Hard Budget Guardrails**: Single-mode daily caps (`daily_limit_mode`: `"cost"` or `"tokens"`) and max resume turns prevent runaway spend across sessions.
+**Already using Zero-G Offload in Antigravity?** Open the installed folder and go straight to [Codex](#codex). Both clients will share the Python code, local credentials, provider routing, and daily limits.
 
-| Capability | Typical MCP Wrapper | Single-Vendor Agent CLI | Read-Only Token Tracker | **Zero-G Offload** |
-| :--- | :---: | :---: | :---: | :---: |
-| **Multi-Protocol Host Support (MCP + ACP + CLI)** | MCP only | CLI only | Local logs only | **Yes (MCP App + ACP stdio + CLI)** |
-| **Context-Load Trigger (`context_load_threshold_pct`)** | No | No | No | **Yes (Rule + Policy)** |
-| **15 Verified Vendor Presets + Custom API / CLI** | Manual JSON | 1 vendor | N/A | **Built-in UI & `.env` vault** |
-| **Live FX (`6.7` fallback) + Auto Token/Cost Limit Conversion** | No | No | Partial | **Yes (Single-mode enforcement)** |
-| **Zero-Leak Secret Handling & Redacted `DEBUG` Log** | Rare | Varies | N/A | **Strict `.env` isolation + redaction** |
+For a new install, use Python 3.10 or later. Download the [prebuilt ZIP](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-plugin.zip) and [SHA-256 checksum](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-plugin.zip.sha256), or clone the [repository](https://github.com/ye-mint/zero-g-offload). The dashboard is already built.
 
----
+| Where you want to run it | Setup |
+| --- | --- |
+| Codex only | Keep the extracted folder in a permanent location. From that folder, run `python -m pip install mcp`, then follow [Codex](#codex). |
+| Antigravity on Windows | Run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from the extracted folder. |
+| Antigravity on macOS or Linux | Run `bash ./install.sh` from the extracted folder. Use `python3` in the examples if needed. |
 
-## Quick Start (Minimal Closed Loop)
+The Antigravity installers default to `~/.gemini/config/plugins/zero-g-offload`. Run the remaining commands from the **installed** folder. To upgrade an existing installation, preserve `.env`, `config/`, and `data/` before replacing files. Review any custom provider or pricing changes before merging new defaults.
 
-Run these steps from the repository root (all paths use unified `/` separators):
+Choose a provider in **Model Management** or [providers.json](config/providers.json). The default provider needs DeepSeek Harness (`dsh`) and `DEEPSEEK_API_KEY`. Supply credentials through environment variables or a local `.env` based on [the template](.env.example). A configured local Ollama endpoint can run without an API key.
 
-### 1. Install (Release Plugin Bundle, Script, or AI-Assisted)
+## Codex
 
-**Option A — Prebuilt Release Zip (No Git / Node.js required):**
-Download `zero-g-offload-v3.4.1-plugin.zip` from [**GitHub Releases**](https://github.com/ye-mint/zero-g-offload/releases/latest), extract `zero-g-offload/` into `%USERPROFILE%\.gemini\config\plugins\` (Windows) or `~/.gemini/config/plugins/` (macOS / Linux), and run `install.ps1` / `install.sh` once to verify Python `mcp` & initialize `.env`.
+Use a Codex CLI with `codex plugin` support. Run both commands from the folder you intend to keep.
 
-**Option B — Windows (PowerShell via Git):**
-```powershell
-git clone https://github.com/ye-mint/zero-g-offload.git
-cd zero-g-offload
-powershell -ExecutionPolicy Bypass -File ./install.ps1
+```sh
+python scripts/install_codex.py
+python scripts/install_codex.py --check
 ```
 
-**macOS / Linux (Bash):**
-```bash
-git clone https://github.com/ye-mint/zero-g-offload.git
-cd zero-g-offload
-chmod +x ./install.sh && ./install.sh
-```
+The installer registers `zero-g-offload@zero-g-local` through the [local Codex marketplace](https://developers.openai.com/plugins/build/plugins). Codex caches the manifest, the skill, and an MCP launch configuration. The server uses this installation's Python interpreter and `mcp_server/server.py`. The generated marketplace lives in `data/codex-marketplace/`. Rerun the installer after upgrading or changing Python environments.
 
-> **Beginner Tip**: You can also hand [`AGENT.md`](AGENT.md) directly to Antigravity, Claude Code, Codex, or Cursor and say: *"Read `AGENT.md` and install Zero-G Offload for me."*
+Start a new Codex chat and try one of these prompts.
 
-### 2. Configure API Key & Preferences (`.env` + `config/settings.jsonc`)
+> Use Zero-G Offload to check the researcher role in read-only mode. Show the active model and remaining quota without starting a task.
 
-Edit the generated `.env` file in your installed directory (`$env:USERPROFILE/.gemini/config/plugins/zero-g-offload/.env` by default) and add a key for your chosen provider (copied from [`.env.example`](.env.example)):
+> Show this week's Zero-G Offload usage, grouped by provider.
 
-```env
-DEEPSEEK_API_KEY=sk-your-key-here
-```
+For a manual MCP-only setup, run `python scripts/zero_g_offload.py export-mcp-config --host codex` and copy the decoded `toml` value into `~/.codex/config.toml`. Choose one registration method. If a manual `zero_g_offload` service exists, the installer will leave it in place and report the conflict. Inspect it with `codex mcp get zero_g_offload` before deciding whether to migrate.
 
-Optionally tune UI language (`zh-CN` / `zh-TW` / `en-US`), daily quota mode, or context-load threshold in [`config/settings.jsonc`](config/settings.jsonc) while offline—or adjust them live inside the dashboard.
+## Quick check
 
-### 3. Verify Environment & Run Your First Offloaded Task
+These commands inspect the environment and simulate routing without calling a model.
 
-```powershell
-# 1) Check active provider, .env credential status, and policy limits
+```sh
 python scripts/zero_g_offload.py doctor
-
-# 2) Run a minimal read-only subagent task to verify end-to-end execution + telemetry
-python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summarize this repository structure in 3 bullets"
-
-# 3) Inspect accumulated token usage and dual-currency cost
+python scripts/zero_g_offload.py run --workdir . --role researcher --mode read-only --task "Map the entry points" --dry-run
 python scripts/zero_g_offload.py usage
-
-# 4) Validate policy/quota/provider readiness without spending tokens (--dry-run), or fan out via batch
-python scripts/zero_g_offload.py run --workdir . --role researcher --task "Summarize repo" --dry-run
-python scripts/zero_g_offload.py batch --spec batch.json --max-workers 3 --progress --fallback-provider ollama
-python scripts/zero_g_offload.py import-logs --logs-dir .zero-g-logs
-python scripts/zero_g_offload.py gc --workdir . --max-age-days 30 --dry-run
 ```
 
-Inside MCP-enabled hosts (such as Antigravity), invoke `open_dashboard` (or click **Zero-G Offload**) to open the visual Control Panel, or call `get_offload_status` / `get_usage_summary` for compact JSON preflight and usage metrics. OpenAI-compatible HTTP providers (including Ollama) now feature both **stateful multi-turn sessions** (`run` + `resume`) with cache-friendly system prompts and a **mode-sandboxed tool-use loop** (`list_dir`, `read_file`, `grep_search`, plus `write_file`, `replace_in_file`, `run_command` in writable modes) with automatic fallback for non-tool endpoints. Non-resume runs support automatic failover via `fallback_provider`, and roles (`coder`, `researcher`, `tester`, `refactorer`) can be routed independently via `role_providers` / `providers --bind-role`.
+Check for `ready: true` in the doctor output. If the provider is unavailable, check the configured command, endpoint, and key name. Set `DSH_BIN` to the full path to `dsh` when it is outside your search path.
 
-CLI operations work headless without opening the panel:
+For a **live task**, replace the workdir with your target repository. The selected provider may receive task data and charge for the call.
 
-```powershell
-python scripts/zero_g_offload.py providers --activate deepseek-harness --set-fallback ollama --bind-role researcher=ollama
-python scripts/zero_g_offload.py policy --preset balanced --limit-mode cost --daily-cost 50
-python scripts/zero_g_offload.py pricing --set-model my-custom-model --input-price 0.5 --output-price 2.0 --currency USD
+```sh
+python scripts/zero_g_offload.py run --workdir "/path/to/repo" --role researcher --mode read-only --task-name survey --task "List the main entry points and their tests"
+python scripts/zero_g_offload.py resume --workdir "/path/to/repo" --task-name survey --mode read-only --task "Summarize the remaining test gaps"
 ```
 
----
+Use `--task-file` for longer instructions and `--output-file` for structured results. For independent tasks, pass a JSON task list to `batch --spec tasks.json --max-workers 3`. Avoid overlapping writes. See the [skill](skills/zero-g-offload/SKILL.md) for more commands.
 
-## Policy & Configuration Guide
+## Host integrations
 
-### When Should Tasks Be Offloaded?
+| Host | Entry point | What it does |
+| --- | --- | --- |
+| Antigravity | `zero-g-offload_monitor` from [mcp_config.json](mcp_config.json) | Open the dashboard. After upgrading, restart **monitor** in the plugin's MCP tab. |
+| Codex | `zero_g_offload` and the Zero-G Offload skill | Inspect cost and readiness over MCP, execute authorized tasks through the CLI. |
+| Claude Code and other MCP clients | `export-mcp-config --host claude-code` | Merge the returned `mcpServers` entry into the client configuration. |
+| Zed, JetBrains and other ACP clients | `export-mcp-config --host acp` | Start [the ACP server](acp_server/server.py) for sessions, prompts, cancellation and preflight. |
+| Scripts, DeepSeek Harness and WorkBuddy | [CLI](scripts/zero_g_offload.py) | Run, resume, batch, inspect usage, or export all host snippets with `export-mcp-config --host all`. |
 
-| Offload to Subagent (`run` / `resume`) | Keep on Primary Agent |
-| :--- | :--- |
-| Current primary context load reaches **`context_load_threshold_pct`** (default `60%`) | Quick Q&A, architecture discussion, or code review |
-| Estimated edits exceed **`min_lines_threshold`** (`80`) or **`min_files_threshold`** (`2`) | Tiny single-file edits (`<= 20` lines) when context load is low |
-| Multi-step compile / test / fix loops (`>= min_steps_threshold`, default `4`) | Handling secrets (`.env`), irreversible OS actions, or cross-workspace rule edits |
-| Large directory read-only surveys (`--role researcher`) | Any request where the user explicitly asks you to work directly |
+The MCP tools `get_offload_status` and `get_usage_summary` return compact results. `open_dashboard` also serves an interactive panel on hosts with MCP Apps support. Use the compact tools in text-only clients. Use the CLI or ACP to launch tasks.
 
-### Key Fields in `config/settings.jsonc`
+## Routing and limits
 
-- **`ui.language`**: `"zh-CN"` | `"zh-TW"` | `"en-US"`
-- **`ui.display_currency`**: `"CNY"` | `"USD"` (also switchable via a single click on Card 1)
-- **`ui.show_call_details`**: `false` by default to keep dashboard payloads compact
-- **`ui.debug_mode`**: `false` by default; when `true`, writes credential-redacted diagnostics to `data/debug.log`
-- **`policy.enabled`**: Master plugin switch (`true` / `false`)
-- **`policy.context_load_threshold_pct`**: `0`–`100` (`60` default in Balanced); triggers proactive delegation when primary context grows heavy (`0` disables)
-- **`policy.daily_limit_mode`**: `"cost"` or `"tokens"` — only the active mode is enforced and counted in remaining quota; toggling between them in the Custom Policy modal auto-converts the limit using the active model's price
-- **`policy.allowed_modes`**: Sandbox presets allowed for subagents (`"read-only"`, `"workspace-write"`, `"danger-full-access"`)
+- Bind `coder`, `researcher`, `tester`, and `refactorer` to different providers. Adapters support DeepSeek Harness, OpenAI-compatible endpoints including Ollama, Claude Code, Codex CLI, and custom CLIs. A configured fallback can handle eligible failures on new tasks.
+- The [host rules](rules/AGENTS.md) describe when to delegate. The host evaluates context pressure. The balanced preset uses a 60% context threshold. Installing the plugin leaves the host's global instructions unchanged.
+- In [settings.jsonc](config/settings.jsonc), select a daily cost limit in CNY or an effective token limit. Effective tokens count input and output, excluding cache tokens. The call cap applies in either mode. A quota check can stop the next call but cannot undo charges for work already started.
+- Use `read-only` for research. Writable modes can run commands with local privileges. Review the chosen adapter and the host's permissions before enabling them.
+- The dashboard has Simplified Chinese, Traditional Chinese, and English interfaces. **Settings** controls language, refresh interval, call details, and debug logging.
 
----
+<details>
+<summary>Custom policy and timeout controls</summary>
 
-## Architecture & Multi-Framework Compatibility
+<img src="assets/custom-policy-modal.png" alt="Custom routing thresholds, timeout limits, daily budget and permission settings" width="520" />
 
-```mermaid
-flowchart LR
-    Host["Primary Host Agent<br/>(Antigravity / Claude Code / Codex / Zed ACP)"]
-    Rules["Policy & Context Governor<br/>(config/settings.jsonc + rules/AGENTS.md)"]
-    MCP["MCP App Server<br/>(mcp_server/server.py)"]
-    ACP["ACP JSON-RPC 2.0 Server<br/>(acp_server/server.py)"]
-    CLI["Unified CLI<br/>(scripts/zero_g_offload.py)"]
-    Adapters["SubagentAdapter Registry<br/>(dsh | openai_compat | claude_code | codex_cli | generic_cli)"]
-    Pricing["Pricing & FX Sync<br/>(zero_g_offload/pricing.py + data/usage_history.jsonl)"]
+</details>
 
-    Host --> Rules
-    Host -->|MCP / UI| MCP
-    Host -->|ACP stdio| ACP
-    Host -->|Subprocess JSON| CLI
-    MCP --> Pricing
-    ACP --> Adapters
-    CLI --> Adapters
-    Adapters --> Pricing
+## Local data and costs
+
+| Location | Contents |
+| --- | --- |
+| `.env` | Local provider credentials. Keep them out of source control, task prompts and shared logs. |
+| `config/` | Settings, role definitions, provider metadata, and the model pricing catalog. |
+| `data/usage_history.jsonl` | Local call history shared by clients pointing to this installation. |
+| `data/exchange_rate.json` | Automatic USD/CNY quote. If both sources fail, the dashboard retries after one minute and uses the previous quote or configured fallback in the meantime. |
+| `.zero-g-logs/`, `.zero-g-state.json` | Task logs and resume state. Read-only runs use the installation's data directory by default. |
+
+Costs are estimates calculated from token counts and the current catalog. Local Ollama usage is counted at zero cost. Set `DSH_OFFLINE_PRICING=1` to skip automatic exchange-rate requests. An explicit `pricing --sync` updates [pricing.json](config/pricing.json). Logs can contain prompts, file paths, or model output. Review them before sharing.
+
+## Development and removal
+
+From a source checkout, run `python -m unittest discover -s tests -v`. To rebuild the panel, run `npm ci` and `node build.mjs` inside `ui/`. From the repository root, `python scripts/package_plugin.py` builds the ZIP and checksum in `dist/`. Use a clean checkout for releases.
+
+To disconnect **only Codex**, run these commands. They leave the shared installation in place.
+
+```sh
+codex plugin remove zero-g-offload@zero-g-local
+codex plugin marketplace remove zero-g-local
 ```
 
-| Host / Ecosystem | Transport | Setup Snippet / Command |
-| :--- | :--- | :--- |
-| **Antigravity** | Built-in MCP Plugin (`mcp_config.json`) | Auto-mounted under `$env:USERPROFILE/.gemini/config/plugins/zero-g-offload` as `zero-g-offload_monitor` |
-| **Claude Code** | MCP (`stdio`) | Add `mcp_server/server.py` to `.mcp.json` or `~/.claude.json` |
-| **OpenAI Codex** | MCP (`stdio`) | Add `[mcp_servers.zero_g_offload]` to `~/.codex/config.toml` |
-| **Zed / JetBrains / ACP Hosts** | ACP (`JSON-RPC 2.0 stdio`) | Point `agent_servers` to `acp_server/server.py` (supports `session/load`, `session/cancel`, `zero_g/providers`, `zero_g/preflight`) |
-| **DeepSeek Harness / WorkBuddy / Scripts** | Unified CLI (`JSON stdout`) | Run `python scripts/zero_g_offload.py ...` |
+If you chose manual MCP registration, use `codex mcp remove zero_g_offload` instead. Before removing the shared installation, disconnect other hosts and back up customized files under `config/`. The Windows uninstaller accepts `-KeepData` and the POSIX uninstaller accepts `--keep-data` to preserve `.env` and `data/`.
 
-Generate ready-to-paste host snippets anytime:
+## Contributors
 
-```powershell
-python scripts/zero_g_offload.py export-mcp-config --host all
-```
+- [ye-mint](https://github.com/ye-mint) maintains the project.
+- **Google Gemini** contributed to earlier iterations as an AI coding assistant.
+- **OpenAI Codex** became the code optimization assistant in v3.4.4c and contributed to the Codex integration, cancellation fixes, dashboard performance, tests, and documentation.
 
----
-
-## Interactive Dashboard
-
-- **4 Aligned KPI Cards**: Today's cost/tokens (with single-click `CNY` / `USD` toggle chip), live readiness + active model (`No API Configured` when unconfigured), remaining daily quota (tracks active `daily_limit_mode` + preset), and cumulative subagent tokens + estimated primary token savings %.
-- **Unified Activity Heatmaps**: Month column headers on Daily view (`Jan` / `1月`), `mm/dd-mm/dd` date ranges on Weekly view, `yy/mm` Monthly tiles, and 2-decimal pricing throughout.
-- **Model Management & Custom Policy Modal**: Activate or edit 15 verified vendor presets or custom OpenAI-compatible/CLI endpoints, switch between **Autonomous Primary Agent** and **Custom Thresholds** modes, tune call duration & idle no-output circuit breakers, and pick from 4 sandbox permission options alongside auto-converting daily caps.
-- **Compact Settings (`⚙`)**: Plugin switch, `zh-CN` / `zh-TW` / `en-US` selector, auto-refresh timer, per-call detail toggle, and a single-row toolbar for **DEBUG Log**, **Config File**, and **Environment Test**.
-
----
-
-## Repository Structure
-
-```text
-zero-g-offload/
-├── plugin.json                 # Antigravity plugin manifest
-├── mcp_config.json             # Built-in MCP server registration
-├── install.ps1                 # Windows one-click installer
-├── install.sh                  # macOS/Linux POSIX installer
-├── uninstall.ps1               # Windows one-click uninstaller (supports -KeepData)
-├── uninstall.sh                # macOS/Linux POSIX uninstaller (supports --keep-data)
-├── AGENT.md                    # Agent-readable automated installation runbook
-├── README.md                   # English documentation
-├── README.zh_CN.md             # Simplified Chinese documentation
-├── LICENSE                     # MIT License
-├── .env.example                # Template for API credentials (.env is git-ignored)
-├── config/
-│   ├── settings.jsonc          # Unified commented JSONC settings (synced with policy.json)
-│   ├── policy.json             # Active delegation thresholds & circuit breakers
-│   ├── providers.json          # Configured API/CLI providers & active selection
-│   ├── pricing.json            # Cached FX rate & per-1M token model pricing
-│   ├── defaults.json           # Runtime defaults
-│   └── roles.json              # Subagent role definitions (coder, researcher, etc.)
-├── zero_g_offload/             # Core Python package (config, adapters, pricing, telemetry, debug_log, cli)
-├── mcp_server/server.py        # FastMCP App server serving dashboard + tools
-├── acp_server/server.py        # Zero-dependency ACP JSON-RPC 2.0 stdio bridge
-├── scripts/
-│   └── zero_g_offload.py       # Unified CLI entrypoint
-├── rules/AGENTS.md             # Primary-agent offloading rules
-├── skills/zero-g-offload/      # Built-in skill instructions (SKILL.md)
-├── ui/                         # Prebuilt single-file MCP App UI (ui/dist/dashboard.html)
-└── tests/test_framework.py     # Unit & integration test suite
-```
-
----
-
-## Development, Testing & Uninstall
-
-```powershell
-# Rebuild single-file dashboard HTML (only needed after editing ui/src/* or ui/template.html)
-cd ui
-npm install
-node build.mjs
-cd ..
-
-# Run full unit & integration test suite
-python -m unittest discover -s tests -v
-
-# One-click uninstall (add -KeepData on Windows or --keep-data on POSIX to preserve .env and data/)
-powershell -ExecutionPolicy Bypass -File ./uninstall.ps1
-# Or on macOS / Linux:
-# ./uninstall.sh --keep-data
-```
-
----
-
-## Security, Limitations & License
-
-- **Security**: API keys are stored solely in your local `.env` file (git-ignored) and redacted (`***REDACTED***`) in `data/debug.log`; never exposed in MCP/ACP/CLI responses.
-- **Limitations**: Automatic context-load estimation (`context_load_threshold_pct`) relies on the host agent respecting [`rules/AGENTS.md`](rules/AGENTS.md) when evaluating prompt weight; live exchange rate & catalog sync falls back gracefully to `6.7` CNY/USD and built-in pricing when offline; local Ollama providers record zero monetary cost while tracking token throughput.
-- **License**: Released under the [MIT License](LICENSE). Built on top of MCP (`modelcontextprotocol`) and ACP JSON-RPC 2.0 standards.
+[MIT License](LICENSE)

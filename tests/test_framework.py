@@ -11,7 +11,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,6 +36,8 @@ from zero_g_offload.config import (  # noqa: E402
     load_policy,
     load_settings,
     parse_dotenv,
+    resolve_dsh_binary,
+    resolve_dsh_for_health,
     save_policy,
     save_settings,
     strip_jsonc_comments,
@@ -45,6 +50,8 @@ from zero_g_offload.pricing import (  # noqa: E402
     fetch_usd_to_cny_rate,
     load_pricing,
     match_model_price,
+    save_pricing,
+    sync_online_pricing,
 )
 from zero_g_offload.providers import (  # noqa: E402
     delete_provider,
@@ -59,11 +66,13 @@ from zero_g_offload.providers import (  # noqa: E402
     set_role_provider,
     upsert_provider,
 )
-from zero_g_offload.runner import parse_ndjson_events  # noqa: E402
+from zero_g_offload.runner import parse_ndjson_events, run_process_with_idle_timeout  # noqa: E402
 from zero_g_offload.telemetry import (  # noqa: E402
     append_usage_record,
     detect_conversation_meta,
+    load_today_usage,
     load_usage_records,
+    load_usage_summary,
     summarize_usage,
 )
 from mcp_server.server import (  # noqa: E402
@@ -97,6 +106,8 @@ scenario = os.environ.get("MOCK_SCENARIO", "ok")
 session_id = "session-mock-001"
 if "--session-id" in args:
     session_id = args[args.index("--session-id") + 1]
+if scenario == "hang_until_resume":
+    scenario = "ok" if "--session-id" in args else "idle_hang"
 
 if scenario == "ok":
     print(json.dumps({"type": "session", "sessionId": session_id, "cwd": os.getcwd()}))
@@ -254,6 +265,44 @@ class TestUniversalPluginFramework(unittest.TestCase):
             rc = cli_main(argv)
         return rc, json.loads(buf.getvalue().strip())
 
+    def test_dashboard_reuses_dsh_detection_but_execution_resolves_fresh(self) -> None:
+        os.environ.pop("DSH_BIN")
+        os.environ["PATH"] = str(self.root)
+        env, _, _ = load_env_vars()
+        with (
+            patch("zero_g_offload.config._DSH_HEALTH_CACHE", None),
+            patch("zero_g_offload.config.shutil.which", return_value=str(self.mock_bin)) as which,
+            patch("zero_g_offload.config.time") as clock,
+        ):
+            clock.monotonic.return_value = 10
+            for _ in range(2):
+                state = open_dashboard().structuredContent
+                self.assertEqual(state["doctor"]["dsh_bin"], str(self.mock_bin))
+                active = next(item for item in state["providers"] if item["active"])
+                self.assertEqual(active["health"]["binary"], str(self.mock_bin))
+            which.assert_called_once_with("dsh", path=str(self.root))
+
+            # Launches must honor a new program even within the status polling interval.
+            which.return_value = sys.executable
+            self.assertEqual(resolve_dsh_binary(env), sys.executable)
+            self.assertEqual(resolve_dsh_for_health({**env, "DSH_BIN": "explicit"}), "explicit")
+            self.assertEqual(which.call_count, 2)
+            clock.monotonic.return_value = 55
+            self.assertEqual(resolve_dsh_for_health(env), str(self.mock_bin))
+            self.assertEqual(which.call_count, 2)
+            clock.monotonic.return_value = 71
+            self.assertEqual(resolve_dsh_for_health(env), sys.executable)
+            self.assertEqual(which.call_count, 3)
+
+            new_env = {**env, "PATH": str(self.workdir), "LOCALAPPDATA": ""}
+            which.return_value = str(self.mock_bin)
+            self.assertEqual(resolve_dsh_for_health(new_env), str(self.mock_bin))
+            self.mock_bin.unlink()
+            which.return_value = None
+            self.assertIsNone(resolve_dsh_for_health(new_env))
+            which.return_value = sys.executable
+            self.assertEqual(resolve_dsh_for_health(new_env), sys.executable)
+
     def test_pricing_single_and_dual_currency(self) -> None:
         cfg = load_pricing()
         rate = float(cfg["usd_to_cny"])
@@ -288,6 +337,93 @@ class TestUniversalPluginFramework(unittest.TestCase):
             )
             self.assertEqual(fallback_cfg["usd_to_cny"], 6.7)
             self.assertEqual(fallback_cfg["rate_source"], "default")
+
+    def test_auto_fx_cache_shared_by_dashboard_cli_and_acp(self) -> None:
+        base = load_pricing()
+        base.update(usd_to_cny=6.25, rate_updated_at="2001-01-01T00:00:00+00:00")
+        save_pricing(base)
+        before = self.pricing_file.read_bytes()
+        append_usage_record({"model": "gpt-4o-mini", "usage": {"input_tokens": 1_000_000}})
+        os.environ.pop("DSH_OFFLINE_PRICING")
+        with patch("zero_g_offload.pricing.fetch_usd_to_cny_rate", return_value=(7.125, "test")) as fetch:
+            state = open_dashboard().structuredContent
+            self.assertEqual(state["pricing"]["usd_to_cny"], 7.125)
+            self.assertEqual(get_usage_summary().structuredContent["usd_to_cny"], 7.125)
+            fetch.assert_called_once()
+        self.assertEqual(self.pricing_file.read_bytes(), before)
+        os.environ["DSH_OFFLINE_PRICING"] = "1"
+        rc, pricing = self.run_cli(["pricing"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(pricing["usd_to_cny"], 7.125)
+        acp = AcpDispatcher().handle_request({"id": 1, "method": "zero_g/usage"})
+        self.assertEqual(acp["result"]["today"], state["usage"]["today"])
+        self.assertEqual(acp["result"]["today"]["cost_cny"], 1.06875)
+
+        # A custom catalog has independent FX data. Editing a model must not copy live FX into it.
+        other = self.root / "other.json"
+        other.write_bytes(before)
+        self.assertEqual(load_pricing(pricing_file=other)["usd_to_cny"], 6.25)
+        rc, edited = self.run_cli(["pricing", "--set-model", "test-fx", "--input-price", "2"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(edited["usd_to_cny"], 7.125)
+        self.assertEqual(json.loads(self.pricing_file.read_bytes())["usd_to_cny"], 6.25)
+        self.assertEqual(load_pricing()["usd_to_cny"], 7.125)
+        with (
+            patch("zero_g_offload.pricing.fetch_usd_to_cny_rate", return_value=(7.25, "manual")),
+            patch("zero_g_offload.pricing.fetch_online_model_prices", side_effect=OSError("offline")),
+        ):
+            sync_online_pricing()
+        self.assertEqual(json.loads(self.pricing_file.read_bytes())["usd_to_cny"], 7.25)
+        self.assertEqual(load_pricing()["usd_to_cny"], 7.25)
+
+    def test_fx_cache_refresh_recovery_and_manual_override(self) -> None:
+        config_dir = self.root / "config"
+        os.environ.pop("DSH_PRICING_FILE")
+        os.environ.pop("DSH_OFFLINE_PRICING")
+        with patch("zero_g_offload.pricing.DEFAULT_CONFIG_DIR", config_dir):
+            cfg = save_pricing({"usd_to_cny": 6.3, "rate_updated_at": "2001-01-01"})
+            cache = self.root / "data" / "exchange_rate.json"
+            with patch("zero_g_offload.pricing.fetch_usd_to_cny_rate", return_value=(7.2, "test")) as fetch:
+                with ThreadPoolExecutor(4) as pool:
+                    results = list(pool.map(ensure_fresh_exchange_rate, [cfg] * 4))
+                self.assertEqual([r["usd_to_cny"] for r in results], [7.2] * 4)
+                fetch.assert_called_once()
+            self.assertTrue(cache.is_file())
+            self.assertNotIn("models", json.loads(cache.read_bytes()))
+            with patch("zero_g_offload.pricing.fetch_usd_to_cny_rate", return_value=(None, "default")):
+                self.assertEqual(ensure_fresh_exchange_rate(max_age_hours=0)["usd_to_cny"], 7.2)
+            save_pricing({**cfg, "usd_to_cny": 6.8})
+            self.assertEqual(load_pricing()["usd_to_cny"], 6.8)
+            cache.write_bytes(b"{broken")
+            self.assertEqual(load_pricing()["usd_to_cny"], 6.8)
+            with (
+                patch("zero_g_offload.pricing.fetch_usd_to_cny_rate", return_value=(7.1, "test")),
+                patch("zero_g_offload.pricing.atomic_write_text", side_effect=PermissionError()),
+            ):
+                self.assertEqual(ensure_fresh_exchange_rate()["usd_to_cny"], 7.1)
+            self.assertEqual(load_pricing()["usd_to_cny"], 6.8)
+
+    def test_fx_outage_backoff_and_explicit_price_edit(self) -> None:
+        os.environ.pop("DSH_OFFLINE_PRICING")
+        save_pricing({"usd_to_cny": 6.3, "rate_updated_at": "2001-01-01"})
+        with (
+            patch("zero_g_offload.pricing.fetch_usd_to_cny_rate", return_value=(None, "default")) as fetch,
+            patch("zero_g_offload.pricing.time") as clock,
+        ):
+            clock.monotonic.return_value = 100
+            for _ in range(2):
+                self.assertEqual(ensure_fresh_exchange_rate()["usd_to_cny"], 6.3)
+            fetch.assert_called_once()
+            clock.monotonic.return_value = 161
+            ensure_fresh_exchange_rate()
+            self.assertEqual(fetch.call_count, 2)
+            edited = app_update_pricing("CNY", 7.15, load_pricing()["models"])
+            self.assertEqual(edited.structuredContent["pricing"]["usd_to_cny"], 7.15)
+            self.assertEqual(fetch.call_count, 2)
+        for invalid in (0, 0.000001, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                save_pricing({"usd_to_cny": invalid})
+        self.assertEqual(load_pricing()["usd_to_cny"], 7.15)
 
     def test_five_dimension_telemetry_and_conversation_detection(self) -> None:
         conv_dir = self.root / "对话09"
@@ -352,6 +488,8 @@ class TestUniversalPluginFramework(unittest.TestCase):
         self.assertEqual(loaded_recs[-1]["usage"]["effective_tokens"], 30000)
         self.assertIn("对话09", loaded_recs[-1]["conversation_label"])
         summary_after = summarize_usage(loaded_recs, today="2026-12-01")
+        self.assertEqual(load_today_usage(today="2026-12-01"), summary_after["today"])
+        self.assertEqual(summarize_usage(loaded_recs, recent_limit=1)["recent"], summary_after["recent"][:1])
         self.assertEqual(summary_after["today"]["calls"], 2)
         self.assertEqual(summary_after["today"]["effective_tokens"], 180000)
         self.assertEqual(summary_after["today"]["estimated_saved_main_output_tokens"], int(round(50000 * 0.85)))
@@ -647,6 +785,55 @@ class TestUniversalPluginFramework(unittest.TestCase):
         self.assertIn("无输出空闲超时", res_idle["primary_agent_tip"])
         self.assertIn("ZERO-G 任务超时提示", res_idle["primary_agent_tip"])
 
+    def test_codex_plugin_uses_only_metadata_and_points_to_shared_install(self) -> None:
+        from scripts.install_codex import write_marketplace
+        from zero_g_offload.providers import codex_server_config
+
+        directory = self.root / "Codex 本地安装"
+        write_marketplace(directory)
+        write_marketplace(directory)
+        marketplace = json.loads((directory / ".agents/plugins/marketplace.json").read_bytes())
+        plugin = directory / marketplace["plugins"][0]["source"]["path"]
+        files = {p.relative_to(plugin).as_posix() for p in plugin.rglob("*") if p.is_file()}
+        self.assertEqual(files, {".codex-plugin/plugin.json", ".mcp.json", "skills/zero-g-offload/SKILL.md"})
+        manifest = json.loads((plugin / ".codex-plugin/plugin.json").read_bytes())
+        self.assertEqual(manifest["version"], __version__)
+        self.assertEqual(manifest["name"], marketplace["plugins"][0]["name"])
+        server = json.loads((plugin / manifest["mcpServers"]).read_bytes())["mcpServers"]["zero_g_offload"]
+        self.assertEqual(server, codex_server_config())
+        self.assertEqual(Path(server["command"]), Path(sys.executable))
+        self.assertEqual(Path(server["args"][-1]), PLUGIN_ROOT / "mcp_server/server.py")
+        skill = (plugin / manifest["skills"] / manifest["name"] / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn((PLUGIN_ROOT / "scripts/zero_g_offload.py").as_posix(), skill)
+        if sys.version_info >= (3, 11):
+            import tomllib
+
+            rc, exported = self.run_cli(["export-mcp-config", "--host", "codex"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(tomllib.loads(exported["toml"])["mcp_servers"]["zero_g_offload"], server)
+        (plugin / ".env").write_text("PRIVATE=fixture", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Unexpected file"):
+            write_marketplace(directory)
+
+    def test_codex_installer_preserves_conflicting_registrations(self) -> None:
+        from scripts import install_codex
+
+        market = self.root / "codex-marketplace"
+        with (
+            patch.object(install_codex, "MARKET_ROOT", market),
+            patch.object(install_codex, "codex") as codex_cli,
+        ):
+            codex_cli.return_value = {"marketplaces": [{"name": "zero-g-local", "root": str(self.workdir)}]}
+            with self.assertRaisesRegex(RuntimeError, "another installation"):
+                install_codex.install()
+            codex_cli.assert_called_once_with("plugin", "marketplace", "list")
+            codex_cli.reset_mock()
+            codex_cli.side_effect = [{"marketplaces": []}, [{"name": "zero_g_offload"}]]
+            with self.assertRaisesRegex(RuntimeError, "Existing MCP"):
+                install_codex.install()
+            self.assertEqual(codex_cli.call_count, 2)
+        self.assertFalse(market.exists())
+
     def test_export_mcp_config_and_mcp_server_tools(self) -> None:
         rc_exp, exp = self.run_cli(["export-mcp-config", "--host", "all"])
         self.assertEqual(rc_exp, 0)
@@ -863,6 +1050,140 @@ class TestUniversalPluginFramework(unittest.TestCase):
         )
         self.assertEqual(deny_resp["result"]["stopReason"], "refusal")
         self.assertEqual(deny_resp["result"]["recovery_scope"], "session")
+
+    def test_acp_stdio_cancels_running_prompt_and_preserves_next_turn(self) -> None:
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        dispatcher = AcpDispatcher()
+        created = dispatcher.handle_request({
+            "id": 1, "method": "session/new", "params": {"cwd": str(self.workdir), "role": "researcher"},
+        })
+        sid = created["result"]["sessionId"]
+        logs = self.root / "cancel_logs"
+
+        def rpc(method: str, **fields) -> bytes:
+            return (json.dumps({"jsonrpc": "2.0", "method": method, **fields}) + "\n").encode()
+
+        params = {"sessionId": sid, "prompt": "测试取消", "log_dir": str(logs)}
+        with subprocess.Popen(
+            [sys.executable, str(PLUGIN_ROOT / "acp_server" / "server.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**os.environ, "MOCK_SCENARIO": "hang_until_resume"},
+        ) as proc:
+            try:
+                proc.stdin.write(rpc("session/prompt", id=2, params=params))
+                proc.stdin.flush()
+                deadline = time.monotonic() + 8
+                while not any("session-mock-001" in p.read_text(encoding="utf-8") for p in logs.glob("*.jsonl")):
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        self.fail("Mock did not start")
+                    time.sleep(0.01)
+                out, err = proc.communicate(
+                    rpc("session/cancel", params={"sessionId": sid})
+                    + rpc("session/prompt", id=3, params=params)
+                    + rpc("session/load", id=4, params={"sessionId": sid}),
+                    timeout=10,
+                )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
+        replies = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [2, 3, 4])
+        self.assertEqual(replies[0]["result"]["stopReason"], "cancelled")
+        self.assertEqual(replies[0]["result"]["error_code"], "SUBAGENT_CANCELLED")
+        self.assertEqual(replies[1]["result"]["stopReason"], "end_turn")
+        self.assertEqual(replies[2]["result"]["turns"], 2)
+        self.assertEqual([r["status"] for r in load_usage_records()], ["cancelled", "ok"])
+
+    def test_acp_cancel_before_execution_is_scoped_to_one_turn(self) -> None:
+        dispatcher = AcpDispatcher()
+        prompt = {"id": 1, "method": "session/prompt", "params": {"sessionId": "a", "prompt": "test"}}
+        first = dispatcher.prepare_request(prompt)
+        second = dispatcher.prepare_request({**prompt, "params": {"sessionId": "a", "prompt": ""}})
+        dispatcher.handle_request({"method": "session/cancel", "params": {"sessionId": "a"}})
+        self.assertEqual(first()["result"]["stopReason"], "cancelled")
+        self.assertEqual(second()["error"]["code"], -32602)
+        self.assertEqual(load_usage_records(), [])
+        # An invalid prompt must also release its cancellation slot.
+        third = dispatcher.prepare_request(prompt)
+        dispatcher.handle_request({"method": "session/cancel", "params": {"sessionId": "a"}})
+        self.assertEqual(third()["result"]["stopReason"], "cancelled")
+        self.assertEqual(load_usage_records(), [])
+
+    def test_acp_cancel_interrupts_http_read(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowResponse(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"{")
+                started.set()
+                release.wait(8)
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), SlowResponse) as server, ThreadPoolExecutor(2) as pool:
+            upsert_provider("slow", {
+                "source": "custom", "label": "slow", "model": "mock-http", "adapter": "openai_compat",
+                "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+            })
+            dispatcher = AcpDispatcher()
+            sid = dispatcher.handle_request({
+                "id": 1, "method": "session/new", "params": {"cwd": str(self.workdir), "provider": "slow"},
+            })["result"]["sessionId"]
+            server.timeout = 5
+            pool.submit(server.handle_request)
+            prompt = pool.submit(dispatcher.handle_request, {
+                "id": 2, "method": "session/prompt", "params": {"sessionId": sid, "prompt": "test"},
+            })
+            try:
+                self.assertTrue(started.wait(5))
+                dispatcher.handle_request({"method": "session/cancel", "params": {"sessionId": "other"}})
+                self.assertFalse(prompt.done())
+                dispatcher.handle_request({"method": "session/cancel", "params": {"sessionId": sid}})
+                self.assertEqual(prompt.result(timeout=3)["result"]["stopReason"], "cancelled")
+            finally:
+                release.set()
+        records = load_usage_records()
+        self.assertEqual([r["status"] for r in records], ["cancelled"])
+        end = json.loads(Path(records[0]["log_file"]).read_text(encoding="utf-8").splitlines()[-1])
+        self.assertFalse(end["timed_out"])
+        self.assertEqual(end["timeout_reason"], "cancelled")
+
+    def test_cancel_when_child_is_not_reading_large_input(self) -> None:
+        cancel = threading.Event()
+        child = (
+            "import time\nfrom pathlib import Path\n"
+            "print('ready', flush=True)\ntime.sleep(3)\nPath('ran_to_completion').touch()"
+        )
+        _, out, _, reason = run_process_with_idle_timeout(
+            [sys.executable, "-c", child], input_bytes=b"x" * 2_000_000, cwd=self.workdir, env=dict(os.environ),
+            timeout_sec=8, idle_timeout_sec=5, cancel_event=cancel, on_stdout_line=lambda line: cancel.set(),
+        )
+        self.assertEqual(out.strip(), "ready")
+        self.assertFalse((self.workdir / "ran_to_completion").exists())
+        self.assertEqual(reason, "cancelled")
+
+    def test_sandbox_search_stops_at_hit_limit_and_respects_cancel(self) -> None:
+        cancel = threading.Event()
+        ctx = SandboxContext(self.workdir, cancel_event=cancel)
+        (self.workdir / "one.txt").write_text("first hit", encoding="utf-8")
+
+        def walk_first_directory(_target):
+            yield str(self.workdir), [], ["one.txt"]
+            self.fail("Search continued beyond the hit limit")
+
+        with patch("zero_g_offload.adapters.sandbox_tools.os.walk", walk_first_directory):
+            hits = execute_sandbox_tool(ctx, "grep_search", {"pattern": "hit", "max_hits": 1})
+        self.assertIn("one.txt:1: first hit", hits)
+        cancel.set()
+        execute_sandbox_tool(ctx, "write_file", {"path": "cancelled.txt", "content": "late"})
+        self.assertFalse((self.workdir / "cancelled.txt").exists())
 
     def test_concurrent_state_and_telemetry_safety(self) -> None:
         state_file = self.root / "concurrent_state.json"
@@ -1229,6 +1550,29 @@ class TestUniversalPluginFramework(unittest.TestCase):
         self.assertEqual(recs[0]["model"], "deepseek-chat")
         self.assertEqual(recs[0]["status"], "timeout")
         self.assertEqual(recs[0]["usage"]["effective_tokens"], 150)
+
+    def test_usage_breakdowns_match_period_across_year_boundary(self) -> None:
+        # Friday 2027-01-01 and Monday 2026-12-28 share ISO week 53.
+        for idx, day in enumerate(("2026-12-27", "2026-12-28", "2027-01-01", "2027-01-04")):
+            append_usage_record({
+                "timestamp": day + "T15:00:00+00:00",
+                "provider_id": f"p{idx}", "conversation_id": f"c{idx}", "status": "ok",
+                "usage": {"input_tokens": 1000 * (idx + 1)},
+            })
+        for period, ids in (("today", {2}), ("this_week", {1, 2}), ("this_month", {2, 3}),
+                            ("all_time", {0, 1, 2, 3}), ("today", {2})):
+            data = load_usage_summary(today="2027-01-01", period=period, recent_limit=0)
+            self.assertEqual(data[period]["calls"], len(ids))
+            self.assertEqual({p["provider_id"] for p in data["by_provider"]}, {f"p{i}" for i in ids})
+            self.assertEqual({c["conversation_id"] for c in data["by_conversation"]}, {f"c{i}" for i in ids})
+        # Check the MCP tool actually passes the requested period through.
+        with patch("zero_g_offload.telemetry.date", wraps=date) as date_mock:
+            date_mock.today.return_value = date(2027, 1, 2)
+            empty = get_usage_summary("today").structuredContent
+        self.assertEqual(empty["summary"]["calls"], 0)
+        self.assertEqual(empty["by_provider"], [])
+        self.assertEqual(empty["top_conversations"], [])
+        self.assertEqual(len(get_usage_summary("all_time").structuredContent["by_provider"]), 4)
 
     def test_llm_visible_mcp_tools(self) -> None:
         self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
@@ -1870,6 +2214,56 @@ class TestUniversalPluginFramework(unittest.TestCase):
         delete_provider("priv-api")
         self.assertNotIn("tester", load_providers().get("role_providers", {}))
 
+    def test_usage_summary_cache_tracks_ledger_day_prices_and_detail_level(self) -> None:
+        day = "2026-12-31"
+        cfg = load_pricing()
+        cfg["usd_to_cny"] = 7.0
+        append_usage_record({
+            "date": day, "model": "gpt-4o-mini", "usage": {"input_tokens": 1_000_000}, "status": "ok",
+        })
+        with patch("zero_g_offload.telemetry.calculate_cost", wraps=calculate_cost) as price:
+            first = load_usage_summary(today=day, pricing_cfg=cfg)
+            first["today"]["calls"] = 900
+            first["by_conversation"][0]["calls"] = 900
+            first["by_provider"].clear()
+            first["recent"][0]["usage"]["input_tokens"] = 0
+            again = load_usage_summary(today=day, pricing_cfg=cfg)
+            price.assert_called_once()
+        self.assertEqual(again["today"]["calls"], 1)
+        self.assertEqual(again["by_conversation"][0]["calls"], 1)
+        self.assertEqual(again["by_provider"][0]["calls"], 1)
+        self.assertEqual(again["recent"][0]["usage"]["input_tokens"], 1_000_000)
+        self.assertEqual(again["today"]["cost_cny"], 1.05)
+        cfg["usd_to_cny"] = 8.0
+        self.assertEqual(load_usage_summary(today=day, pricing_cfg=cfg)["today"]["cost_cny"], 1.2)
+        self.assertFalse(load_usage_summary(today=day, pricing_cfg=cfg, recent_limit=0)["recent"])
+        self.assertEqual(load_usage_summary(today="2027-01-01", pricing_cfg=cfg)["today"]["calls"], 0)
+
+        # A reader can observe only the first part of a JSONL append, even mid-character.
+        raw = (json.dumps({
+            "timestamp": day + "T22:00:00", "provider_id": "ollama-test", "conversation_label": "本地",
+            "usage": {"input_tokens": 1_000_000}, "status": "timeout",
+        }, ensure_ascii=False) + "\n").encode("utf-8")
+        split = raw.index("本".encode()) + 1
+        with self.telemetry_file.open("ab") as fh:
+            fh.write(raw[:split])
+        self.assertEqual(load_usage_summary(today=day, pricing_cfg=cfg)["all_time"]["calls"], 1)
+        with self.telemetry_file.open("ab") as fh:
+            fh.write(raw[split:])
+        summary = load_usage_summary(today=day, pricing_cfg=cfg)
+        self.assertEqual(summary["today"]["calls"], 2)
+        self.assertEqual(summary["today"]["cost_cny"], 1.2)
+        self.assertEqual(summary["today"], load_today_usage(today=day, pricing_cfg=cfg))
+        # Rewriting earlier rows and adding a new one can preserve the first 128 bytes.
+        previous = self.telemetry_file.read_bytes()
+        replaced = previous.removesuffix(raw) + raw.replace(b"1000000", b"2000000")
+        self.telemetry_file.write_bytes(replaced + raw)
+        changed = load_usage_summary(today=day, pricing_cfg=cfg)
+        self.assertEqual(changed["today"]["calls"], 3)
+        self.assertEqual(changed["today"]["input_tokens"], 4_000_000)
+        self.telemetry_file.write_bytes(b"")
+        self.assertEqual(load_usage_summary(today=day, pricing_cfg=cfg)["all_time"]["calls"], 0)
+
     def test_telemetry_incremental_cache_and_batch_cost_breaker(self) -> None:
         # 1) Incremental cache hit, append, and overwrite correctness
         append_usage_record(
@@ -1963,9 +2357,10 @@ class TestUniversalPluginFramework(unittest.TestCase):
                     self.assertIsInstance(other_val, str, f"{lang}.{key} type mismatch")
                     self.assertEqual(set(ph_re.findall(other_val)), base_ph, f"{lang}.{key} placeholder mismatch")
 
-        self.assertEqual(__version__, "3.4.1")
+        for filename in ("plugin.json", "ui/package.json", "ui/package-lock.json"):
+            self.assertEqual(json.loads((PLUGIN_ROOT / filename).read_bytes())["version"], __version__, filename)
         html = dashboard_html()
-        self.assertIn("3.4.1", html)
+        self.assertIn(__version__, html)
         self.assertIn("roleRoutingBar", html)
         self.assertIn("priceInputPer1M", html)
 
@@ -1973,8 +2368,9 @@ class TestUniversalPluginFramework(unittest.TestCase):
         import zipfile
         from scripts.package_plugin import build_plugin_bundle
 
-        out_zip = self.root / "zero-g-offload-v3.4.1-plugin.zip"
-        summary = build_plugin_bundle(output_path=out_zip, version="3.4.1")
+        out_zip = self.root / f"zero-g-offload-v{__version__}-plugin.zip"
+        summary = build_plugin_bundle(output_path=out_zip)
+        self.assertEqual(summary["version"], __version__)
         self.assertEqual(summary["status"], "ok")
         self.assertTrue(out_zip.is_file())
         self.assertGreater(summary["size_bytes"], 50_000)
@@ -1983,6 +2379,8 @@ class TestUniversalPluginFramework(unittest.TestCase):
             names = set(zf.namelist())
         self.assertIn("zero-g-offload/plugin.json", names)
         self.assertIn("zero-g-offload/CHANGELOG.md", names)
+        self.assertIn("zero-g-offload/scripts/install_codex.py", names)
+        self.assertIn("zero-g-offload/skills/zero-g-offload/SKILL.md", names)
         self.assertIn("zero-g-offload/ui/dist/dashboard.html", names)
         self.assertNotIn("zero-g-offload/.env", names)
         self.assertFalse(any("/data/" in n or "/node_modules/" in n or "/tests/" in n for n in names))

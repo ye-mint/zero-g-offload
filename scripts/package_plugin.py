@@ -38,6 +38,8 @@ REQUIRED_FILES: tuple[str, ...] = (
     "README.zh_CN.md",
     "CHANGELOG.md",
     "AGENT.md",
+    "scripts/install_codex.py",
+    "skills/zero-g-offload/SKILL.md",
     "ui/dist/dashboard.html",
 )
 
@@ -136,7 +138,7 @@ def collect_release_files(root: Path = PLUGIN_ROOT) -> list[tuple[Path, str]]:
 
 
 def _make_zip_info(arcname: str, is_executable: bool) -> zipfile.ZipInfo:
-    info = zipfile.ZipInfo(filename=arcname, date_time=(2026, 12, 20, 0, 0, 0))
+    info = zipfile.ZipInfo(filename=arcname, date_time=(2026, 12, 29, 0, 0, 0))
     info.compress_type = zipfile.ZIP_DEFLATED
     mode = 0o755 if is_executable else 0o644
     info.external_attr = (stat.S_IFREG | mode) << 16
@@ -196,7 +198,7 @@ def build_plugin_bundle(
     audit = audit_plugin_zip(output_path)
     digest = hashlib.sha256(output_path.read_bytes()).hexdigest()
     sha_file = output_path.with_name(f"{output_path.name}.sha256")
-    sha_file.write_text(f"{digest}  {output_path.name}\n", encoding="utf-8")
+    sha_file.write_text(f"{digest}  {output_path.name}\n", encoding="utf-8", newline="\n")
 
     return {
         "status": "ok",

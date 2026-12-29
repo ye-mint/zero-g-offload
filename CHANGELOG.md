@@ -4,6 +4,24 @@ All notable feature updates and release highlights for **AGY Zero-G Offload** ar
 
 ---
 
+## [v3.4.4c] - 2026-12-29
+
+自 v3.4.4c 起，项目的代码优化助手由 Google Gemini 更换为 OpenAI Codex。
+
+- 在现有安装目录运行 `python scripts/install_codex.py`，即可为 **Codex** 注册本地插件、技能和 MCP 服务。用 `--check` 核对注册结果。Codex 与 Antigravity 共用配置和用量记录。
+- **ACP** 在命令行子进程运行或 HTTP 等待响应时可以处理 `session/cancel`。取消和超时分开记录，同一会话可继续派单。
+- **控制面板和预检** 复用未变的统计结果，减少重复查找 `dsh` 和解析配置的开销。服务商、对话明细和总计使用相同的时间范围。
+- **自动汇率刷新** 将结果写入 `data/exchange_rate.json`，保留手动定价。离线时沿用上一条可用汇率或配置的回退值。
+
+Starting with v3.4.4c, OpenAI Codex takes over from Google Gemini as the project's code optimization assistant.
+
+- Run `python scripts/install_codex.py` in the existing installation to register the local **Codex plugin**. Use `--check` to verify the plugin and its MCP entry. Antigravity and Codex share the same configuration and usage ledger.
+- **ACP** accepts `session/cancel` while a CLI process runs or an established HTTP request waits for a response. The next turn can reuse the session. Timeouts and cancellations have separate outcomes.
+- **Dashboard and preflight checks** reuse unchanged summaries and reduce repeated binary lookups and configuration parsing. Provider and conversation totals respect the requested period.
+- **Automatic FX updates** use `data/exchange_rate.json` and preserve manual catalog edits. Offline refreshes use a previous quote or the configured fallback.
+
+---
+
 ## [v3.4.1] - 2026-12-20
 
 ### 问题修复与兼容性加固 / Bug Fixes & Compatibility

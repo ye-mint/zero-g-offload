@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from typing import Any
 
 from .. import __version__
 from ..config import resolve_readonly_logs_dir
-from ..io_utils import atomic_write_text, ensure_log_dir, file_lock
+from ..io_utils import CancellationEvent, atomic_write_text, ensure_log_dir, file_lock
 from ..prompts import build_chat_messages
 from ..runner import truncate_text
 from .base import (
@@ -30,6 +31,24 @@ from .sandbox_tools import SandboxContext, execute_sandbox_tool, get_openai_tool
 
 _RETRYABLE_HTTP_CODES = {429, 502, 503, 504}
 _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
+
+
+class _CancellableHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Keep urllib's HTTP, TLS and proxy handling and register the connected socket before sending."""
+
+    def __init__(self, cancel_event: CancellationEvent) -> None:
+        super().__init__()
+        self.cancel_event = cancel_event
+
+    def do_open(self, http_class, req, **kwargs):
+        cancel_event = self.cancel_event
+
+        class Connection(http_class):
+            def connect(self):
+                super().connect()
+                cancel_event.watch_socket(self.sock)
+
+        return super().do_open(Connection, req, **kwargs)
 
 
 def _safe_session_filename(session_id: str) -> str:
@@ -210,6 +229,9 @@ class OpenAICompatAdapter(SubagentAdapter):
         error_code: str | None = None
         error_message: str | None = None
         limit_type: str | None = None
+        urlopen = urllib.request.urlopen
+        if isinstance(request.cancel_event, CancellationEvent):
+            urlopen = urllib.request.build_opener(_CancellableHandler(request.cancel_event)).open
 
         with log_path.open("w", encoding="utf-8") as log_fh:
             def _write_log(obj: dict[str, Any]) -> None:
@@ -232,14 +254,7 @@ class OpenAICompatAdapter(SubagentAdapter):
                 }
             )
 
-            while True:
-                if request.cancel_event is not None and request.cancel_event.is_set():
-                    status = "cancelled"
-                    exit_code = -1
-                    error_code = "SUBAGENT_CANCELLED"
-                    error_message = "HTTP 请求发送前收到取消信号"
-                    break
-
+            while not sandbox_ctx.cancelled():
                 elapsed = time.monotonic() - started
                 if request.timeout > 0 and elapsed >= request.timeout:
                     status = "timeout"
@@ -268,6 +283,8 @@ class OpenAICompatAdapter(SubagentAdapter):
                 restarted_loop = False
 
                 for attempt in range(2):
+                    if sandbox_ctx.cancelled():
+                        break
                     req_obj = urllib.request.Request(
                         endpoint,
                         data=payload_bytes,
@@ -280,14 +297,20 @@ class OpenAICompatAdapter(SubagentAdapter):
                     error_message = None
                     limit_type = None
                     try:
-                        with urllib.request.urlopen(req_obj, timeout=req_timeout) as resp:
+                        with urlopen(req_obj, timeout=req_timeout) as resp:
                             raw_resp = resp.read().decode("utf-8", errors="replace")
                             resp_obj = json.loads(raw_resp)
                         break
                     except urllib.error.HTTPError as exc:
                         status = "error"
                         exit_code = 1
-                        raw_resp = exc.read().decode("utf-8", errors="replace")
+                        with exc:
+                            try:
+                                raw_resp = exc.read().decode("utf-8", errors="replace")
+                            except (OSError, http.client.HTTPException):
+                                raw_resp = ""
+                        if sandbox_ctx.cancelled():
+                            break
                         error_code = f"HTTP_{exc.code}"
                         error_message = f"HTTP {exc.code}: {raw_resp[:300]}"
                         if exc.code == 400 and "max_completion_tokens" in raw_resp and "max_tokens" in body and not use_max_completion_tokens:
@@ -303,9 +326,6 @@ class OpenAICompatAdapter(SubagentAdapter):
                         if attempt == 0 and exc.code in _RETRYABLE_HTTP_CODES:
                             if request.cancel_event is not None:
                                 if request.cancel_event.wait(1.0):
-                                    status = "cancelled"
-                                    error_code = "SUBAGENT_CANCELLED"
-                                    error_message = "HTTP 重试等待期间收到取消信号"
                                     break
                             else:
                                 time.sleep(1.0)
@@ -338,6 +358,8 @@ class OpenAICompatAdapter(SubagentAdapter):
                         error_message = f"模型调用失败: {exc}"
                         break
 
+                if sandbox_ctx.cancelled() and not resp_obj:
+                    break
                 if restarted_loop:
                     continue
 
@@ -367,6 +389,8 @@ class OpenAICompatAdapter(SubagentAdapter):
                     except Exception:  # noqa: BLE001
                         pass
 
+                if sandbox_ctx.cancelled():
+                    break
                 choices = resp_obj.get("choices")
                 msg = (choices[0].get("message") if isinstance(choices[0], dict) else None) if (isinstance(choices, list) and choices) else None
                 tool_calls = msg.get("tool_calls") if isinstance(msg, dict) else None
@@ -383,6 +407,8 @@ class OpenAICompatAdapter(SubagentAdapter):
                         assistant_tool_msg["reasoning_content"] = msg["reasoning_content"]
                     working_messages.append(assistant_tool_msg)
                     for tc in tool_calls:
+                        if sandbox_ctx.cancelled():
+                            break
                         tc_id = str(tc.get("id") or f"call_{steps_count}_{uuid.uuid4().hex[:6]}") if isinstance(tc, dict) else f"call_{steps_count}"
                         fn_obj = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else {}
                         fn_name = str(fn_obj.get("name") or "")
@@ -408,6 +434,13 @@ class OpenAICompatAdapter(SubagentAdapter):
                 final_text = str(msg.get("content") or "") if isinstance(msg, dict) else ""
                 break
 
+            if sandbox_ctx.cancelled():
+                status = "cancelled"
+                exit_code = -1
+                error_code = "SUBAGENT_CANCELLED"
+                error_message = "已取消模型请求和后续工具调用"
+                limit_type = None
+                final_text = ""
             duration_sec = round(time.monotonic() - started, 2)
             if status == "ok":
                 updated_messages = [*chat_messages, {"role": "assistant", "content": final_text}]
@@ -421,7 +454,7 @@ class OpenAICompatAdapter(SubagentAdapter):
                 {
                     "type": "delegate_end",
                     "exit_code": exit_code,
-                    "timed_out": timeout_reason is not None,
+                    "timed_out": status == "timeout",
                     "timeout_reason": timeout_reason,
                     "duration_sec": duration_sec,
                     "session_id": session_id,

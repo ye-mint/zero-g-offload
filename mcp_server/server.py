@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +57,7 @@ from zero_g_offload.providers import (  # noqa: E402
     set_role_provider,
     upsert_provider,
 )
-from zero_g_offload.telemetry import load_usage_records, summarize_usage  # noqa: E402
+from zero_g_offload.telemetry import load_usage_records, load_usage_summary  # noqa: E402
 
 APP_URI = "ui://zero-g-offload/dashboard.html"
 DASHBOARD_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "dashboard.html"
@@ -136,13 +137,13 @@ def assemble_dashboard_state(
     policy = load_policy()
     pricing = ensure_fresh_exchange_rate(load_pricing())
     show_details = bool(settings["ui"]["show_call_details"]) if include_debug is None else bool(include_debug)
-    records = load_usage_records()
-    usage = summarize_usage(
-        records,
+    usage = load_usage_summary(
         pricing_cfg=pricing,
         recent_limit=25 if show_details else 0,
     )
-    doctor_report, _code = build_doctor_report(live=live_doctor)
+    doctor_report, _code = build_doctor_report(
+        live=live_doctor, pricing_cfg=pricing, today_usage=usage["today"]
+    )
     active_provider, providers = list_providers_with_status(env)
     providers_raw = load_providers()
     fallback_provider = str(providers_raw.get("fallback_provider") or "")
@@ -388,7 +389,7 @@ def get_usage_summary(period: str = "today", top_conversations: int = 5) -> Call
 
     top_n = max(0, min(20, int(top_conversations)))
     pricing = ensure_fresh_exchange_rate(load_pricing())
-    usage = summarize_usage(load_usage_records(), pricing_cfg=pricing, recent_limit=0)
+    usage = load_usage_summary(pricing_cfg=pricing, recent_limit=0, period=clean_period)
     bucket = usage[clean_period]
     convs = [
         {
@@ -639,7 +640,7 @@ def app_upsert_provider(
             set_env_secret(key_env, api_key.strip())
         saved_model = str(saved_entry.get("model") or "").strip()
         if isinstance(model_price, dict) and saved_model:
-            cur_pricing = load_pricing()
+            cur_pricing = load_pricing(include_cached_rate=False)
             existing_entry = dict(cur_pricing.get("models", {}).get(saved_model) or {})
             price_payload = {
                 "currency": str(model_price.get("currency") or existing_entry.get("currency") or "USD").upper(),
@@ -697,6 +698,8 @@ def app_update_pricing(
             {
                 "display_currency": display_currency,
                 "usd_to_cny": usd_to_cny,
+                "rate_source": "manual",
+                "rate_updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 "models": models,
             }
         )

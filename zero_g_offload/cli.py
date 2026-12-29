@@ -26,12 +26,12 @@ from .config import (
     load_env_vars,
     load_policy,
     load_roles,
-    resolve_dsh_binary,
+    resolve_dsh_for_health,
     resolve_readonly_logs_dir,
     save_policy,
 )
 from .debug_log import debug_log
-from .io_utils import atomic_write_text, file_lock
+from .io_utils import CancellationEvent, atomic_write_text, file_lock
 from .policy_guard import compute_remaining_quota, evaluate_policy_guard
 from .pricing import calculate_cost, load_pricing, save_pricing, sync_online_pricing
 from .prompts import build_prompt
@@ -51,8 +51,8 @@ from .telemetry import (
     append_usage_record,
     detect_conversation_meta,
     import_from_dsh_logs,
-    load_usage_records,
-    summarize_usage,
+    load_today_usage,
+    load_usage_summary,
 )
 
 _STDERR_LOCK = threading.Lock()
@@ -300,17 +300,18 @@ def build_doctor_report(
     pricing_file: str | None = None,
     live: bool = False,
     defaults: dict[str, Any] | None = None,
+    pricing_cfg: dict[str, Any] | None = None,
+    today_usage: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Assemble environment, active provider, key, policy, and today's cost status."""
-    cfg_defaults = defaults or load_defaults()
     env, _api_key_source, env_path = load_env_vars(env_file)
     policy = load_policy(policy_file=policy_file)
-    dsh_bin = resolve_dsh_binary(env)
 
     active_pid, active_cfg = get_provider(providers_file=providers_file)
     adapter_type = str(active_cfg.get("adapter") or "dsh")
     adapter = get_adapter(adapter_type)
     provider_health = adapter.check_health(active_cfg, env)
+    dsh_bin = provider_health.get("binary") if adapter_type == "dsh" else resolve_dsh_for_health(env)
 
     key_env = str(
         active_cfg.get("api_key_env")
@@ -319,12 +320,10 @@ def build_doctor_report(
     active_key_configured = bool(env.get(key_env, "").strip()) if key_env else True
     key_source = get_env_key_source(key_env, env_file)
 
-    pricing_cfg = load_pricing(pricing_file=pricing_file)
-    usage_summary = summarize_usage(
-        load_usage_records(telemetry_file),
-        pricing_cfg=pricing_cfg,
-    )
-    today_usage = usage_summary["today"]
+    if pricing_cfg is None:
+        pricing_cfg = load_pricing(pricing_file=pricing_file)
+    if today_usage is None:
+        today_usage = load_today_usage(telemetry_file, pricing_cfg=pricing_cfg)
 
     policy_block = evaluate_policy_guard(policy, today_usage)
     remaining_quota = compute_remaining_quota(policy, today_usage)
@@ -513,12 +512,12 @@ def cmd_policy(args: argparse.Namespace) -> int:
 
 
 def cmd_pricing(args: argparse.Namespace) -> int:
+    set_model = getattr(args, "set_model", None)
     if getattr(args, "sync", False):
         cfg = sync_online_pricing(pricing_file=args.pricing_file)
     else:
-        cfg = load_pricing(pricing_file=args.pricing_file)
+        cfg = load_pricing(pricing_file=args.pricing_file, include_cached_rate=not set_model)
 
-    set_model = getattr(args, "set_model", None)
     if set_model:
         try:
             existing = dict(cfg.get("models", {}).get(set_model) or {})
@@ -530,7 +529,8 @@ def cmd_pricing(args: argparse.Namespace) -> int:
                 "output_per_1m": float(args.output_price) if args.output_price is not None else float(existing.get("output_per_1m", 0.0)),
             }
             cfg.setdefault("models", {})[set_model.strip()] = entry
-            cfg = save_pricing(cfg, pricing_file=args.pricing_file)
+            save_pricing(cfg, pricing_file=args.pricing_file)
+            cfg = load_pricing(pricing_file=args.pricing_file)
         except ValueError as exc:
             _emit_json({"status": "error", "error_code": "INVALID_PRICING", "error_message": str(exc)})
             return 2
@@ -541,8 +541,7 @@ def cmd_pricing(args: argparse.Namespace) -> int:
 
 def cmd_usage(args: argparse.Namespace) -> int:
     pricing_cfg = load_pricing(pricing_file=args.pricing_file)
-    records = load_usage_records(args.telemetry_file)
-    summary = summarize_usage(records, pricing_cfg=pricing_cfg)
+    summary = load_usage_summary(args.telemetry_file, pricing_cfg=pricing_cfg)
     _emit_json({"status": "ok", **summary})
     return 0
 
@@ -698,10 +697,7 @@ def _run_single_delegation(
             saved_turns = int(saved_state.get("turns", 0))
 
     pricing_cfg = load_pricing(pricing_file=args.pricing_file)
-    today_summary = summarize_usage(
-        load_usage_records(args.telemetry_file),
-        pricing_cfg=pricing_cfg,
-    )["today"]
+    today_summary = load_today_usage(args.telemetry_file, pricing_cfg=pricing_cfg)
 
     policy_block = evaluate_policy_guard(
         policy,
@@ -807,7 +803,7 @@ def _run_single_delegation(
     )
 
     own_cancel = cancel_event is None
-    active_cancel_event = cancel_event or threading.Event()
+    active_cancel_event = cancel_event or CancellationEvent()
     prev_handlers: dict[int, Any] = {}
     if own_cancel and threading.current_thread() is threading.main_thread():
         def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -1247,10 +1243,7 @@ def cmd_batch(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
 
     policy = load_policy(policy_file=args.policy_file)
     pricing_cfg = load_pricing(pricing_file=args.pricing_file)
-    today_summary = summarize_usage(
-        load_usage_records(args.telemetry_file),
-        pricing_cfg=pricing_cfg,
-    )["today"]
+    today_summary = load_today_usage(args.telemetry_file, pricing_cfg=pricing_cfg)
     batch_block = evaluate_policy_guard(policy, today_summary)
     if batch_block is not None:
         _emit_result({"status": "error", **batch_block}, output_file)
@@ -1281,7 +1274,7 @@ def cmd_batch(args: argparse.Namespace, defaults: dict[str, Any]) -> int:
     ordered_results: list[tuple[int, dict[str, Any]]] = [(-1, {})] * len(task_namespaces)
     workers = max(1, min(int(args.max_workers), len(task_namespaces)))
 
-    batch_cancel_event = threading.Event()
+    batch_cancel_event = CancellationEvent()
     session_abort_event = threading.Event()
     abort_lock = threading.Lock()
     abort_info: dict[str, Any] = {}

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..config import resolve_dsh_binary
+from ..config import resolve_dsh_for_health
 from ..runner import run_dsh_task
 from .base import ExecutionRequest, ExecutionResult, SubagentAdapter, TokenUsage
 
@@ -73,7 +73,7 @@ class DshAdapter(SubagentAdapter):
         provider_cfg: dict[str, Any],
         env: dict[str, str],
     ) -> dict[str, Any]:
-        dsh_bin = resolve_dsh_binary(env)
+        dsh_bin = resolve_dsh_for_health(env)
         key_env = str(provider_cfg.get("api_key_env") or "DEEPSEEK_API_KEY").strip()
         has_key = bool(env.get(key_env, "").strip()) if key_env else True
         return {

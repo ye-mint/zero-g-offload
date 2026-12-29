@@ -241,7 +241,7 @@ class _BaseCliAdapter(SubagentAdapter):
             except OSError as exc:
                 raw_stderr = str(exc)
 
-            timed_out = timeout_reason is not None
+            timed_out = timeout_reason in ("idle", "total")
             duration_sec = round(time.monotonic() - started, 2)
             if raw_stderr.strip():
                 log_fh.write(json.dumps({"type": "delegate_stderr", "text": raw_stderr}, ensure_ascii=False) + "\n")

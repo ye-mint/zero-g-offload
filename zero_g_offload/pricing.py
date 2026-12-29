@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import time
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,9 +18,11 @@ from .config import (
     resolve_settings_file,
     save_settings,
 )
-from .io_utils import atomic_write_text
+from .io_utils import atomic_write_text, file_lock
 
 DEFAULT_USD_TO_CNY = 6.7
+_FX_RETRY_AFTER: dict[Path, float] = {}
+_FX_RETRY_SECONDS = 60
 
 FX_API_URLS = (
     "https://open.er-api.com/v6/latest/USD",
@@ -202,6 +206,41 @@ def resolve_pricing_file(
     return (config_dir or DEFAULT_CONFIG_DIR) / "pricing.json"
 
 
+def _rate_cache_path(target: Path) -> Path:
+    if target == DEFAULT_CONFIG_DIR / "pricing.json":
+        return DEFAULT_CONFIG_DIR.parent / "data" / "exchange_rate.json"
+    return target.parent / "data" / f"{target.name}.exchange_rate.json"
+
+
+def _rate_fields(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {key: cfg[key] for key in ("usd_to_cny", "rate_source", "rate_updated_at")}
+
+
+def _rate_time(cfg: dict[str, Any]) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(cfg.get("rate_updated_at") or "").strip()).astimezone()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _cached_rate(path: Path, base: dict[str, Any]) -> dict[str, Any]:
+    """A manual FX edit invalidates the cached quote, while model-only edits preserve it."""
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(entry, dict) or entry.get("base") != _rate_fields(base):
+            return {}
+        rate = round(float(entry["usd_to_cny"]), 4)
+        updated = _rate_time(entry)
+        if not math.isfinite(rate) or rate <= 0 or updated is None or updated > datetime.now().astimezone():
+            return {}
+        if not isinstance(entry.get("rate_source"), str) or not isinstance(entry.get("rate_updated_at"), str):
+            return {}
+        entry["usd_to_cny"] = rate
+        return _rate_fields(entry)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return {}
+
+
 def _validate_price_entry(raw: Any, model_name: str) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"模型 '{model_name}' 的价格配置必须是对象")
@@ -212,10 +251,10 @@ def _validate_price_entry(raw: Any, model_name: str) -> dict[str, Any]:
     for key in ("input_per_1m", "cache_read_per_1m", "cache_write_per_1m", "output_per_1m"):
         try:
             val = float(raw.get(key, 0.0))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"模型 '{model_name}' 的字段 '{key}' 必须是数字") from exc
-        if val < 0:
-            raise ValueError(f"模型 '{model_name}' 的字段 '{key}' 不能为负数")
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"模型 '{model_name}' 的字段 '{key}' 必须是非负有限数")
         entry[key] = round(val, 6)
     return entry
 
@@ -226,11 +265,11 @@ def validate_pricing_config(raw: dict[str, Any]) -> dict[str, Any]:
     if currency not in ("CNY", "USD"):
         raise ValueError("display_currency 仅支持 CNY 或 USD")
     try:
-        usd_to_cny = float(raw.get("usd_to_cny", DEFAULT_USD_TO_CNY))
-    except (TypeError, ValueError) as exc:
+        usd_to_cny = round(float(raw.get("usd_to_cny", DEFAULT_USD_TO_CNY)), 4)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("usd_to_cny 必须是正数") from exc
-    if usd_to_cny <= 0:
-        raise ValueError("usd_to_cny 必须大于 0")
+    if not math.isfinite(usd_to_cny) or usd_to_cny <= 0:
+        raise ValueError("usd_to_cny 必须是大于 0 的有限数")
 
     raw_models = raw.get("models")
     if not isinstance(raw_models, dict) or not raw_models:
@@ -248,7 +287,7 @@ def validate_pricing_config(raw: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "display_currency": currency,
-        "usd_to_cny": round(usd_to_cny, 4),
+        "usd_to_cny": usd_to_cny,
         "rate_source": str(raw.get("rate_source") or "default"),
         "rate_updated_at": str(raw.get("rate_updated_at") or ""),
         "pricing_source": str(raw.get("pricing_source") or "builtin"),
@@ -260,14 +299,19 @@ def validate_pricing_config(raw: dict[str, Any]) -> dict[str, Any]:
 def load_pricing(
     config_dir: Path | None = None,
     pricing_file: Path | str | None = None,
+    *,
+    include_cached_rate: bool = True,
 ) -> dict[str, Any]:
-    """Load and validate pricing configuration (syncing currency preference from settings.jsonc)."""
+    """Load effective prices. Catalog editors use the configured rate instead of the runtime quote."""
     target = resolve_pricing_file(config_dir=config_dir, pricing_file=pricing_file)
     if not target.is_file():
         cfg = json.loads(json.dumps(DEFAULT_PRICING))
     else:
         loaded = json.loads(target.read_text(encoding="utf-8"))
         cfg = validate_pricing_config(loaded)
+
+    if include_cached_rate:
+        cfg.update(_cached_rate(_rate_cache_path(target), cfg))
 
     if pricing_file is None and not os.environ.get("DSH_PRICING_FILE", "").strip():
         s_path = resolve_settings_file(config_dir=config_dir)
@@ -289,6 +333,7 @@ def save_pricing(
         target,
         json.dumps(normalized, ensure_ascii=False, indent=2) + "\n",
     )
+    _FX_RETRY_AFTER.pop(_rate_cache_path(target), None)
     return normalized
 
 
@@ -299,7 +344,7 @@ def set_display_currency(
     pricing_file: Path | str | None = None,
 ) -> dict[str, Any]:
     """Switch display_currency in both pricing.json and settings.jsonc."""
-    cfg = load_pricing(config_dir=config_dir, pricing_file=pricing_file)
+    cfg = load_pricing(config_dir=config_dir, pricing_file=pricing_file, include_cached_rate=False)
     cfg["display_currency"] = currency.upper()
     saved = save_pricing(cfg, config_dir=config_dir, pricing_file=pricing_file)
     if pricing_file is None and not os.environ.get("DSH_PRICING_FILE", "").strip():
@@ -320,9 +365,9 @@ def fetch_usd_to_cny_rate(timeout: float = 5.0) -> tuple[float | None, str]:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             rates = data.get("rates") if isinstance(data, dict) else None
             if isinstance(rates, dict) and rates.get("CNY"):
-                rate = float(rates["CNY"])
-                if rate > 0:
-                    return round(rate, 4), url
+                rate = round(float(rates["CNY"]), 4)
+                if math.isfinite(rate) and rate > 0:
+                    return rate, url
         except Exception:  # noqa: BLE001
             continue
     return None, "default"
@@ -370,7 +415,7 @@ def sync_online_pricing(
     timeout: float = 8.0,
 ) -> dict[str, Any]:
     """Fetch online exchange rate (fallback 6.7) and online model pricing, then save pricing.json."""
-    current = load_pricing(config_dir=config_dir, pricing_file=pricing_file)
+    current = load_pricing(config_dir=config_dir, pricing_file=pricing_file, include_cached_rate=False)
     now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
 
     rate, rate_source = fetch_usd_to_cny_rate(timeout=min(timeout, 5.0))
@@ -390,7 +435,32 @@ def sync_online_pricing(
     except Exception:  # noqa: BLE001
         pass
 
-    return save_pricing(current, config_dir=config_dir, pricing_file=pricing_file)
+    save_pricing(current, config_dir=config_dir, pricing_file=pricing_file)
+    return load_pricing(config_dir=config_dir, pricing_file=pricing_file)
+
+
+def _refresh_rate_cache(
+    cache_path: Path,
+    base: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    force: bool,
+) -> None:
+    # Avoid waiting on both FX endpoints on every dashboard poll during an outage.
+    if not force and time.monotonic() < _FX_RETRY_AFTER.get(cache_path, 0):
+        return
+    rate, source = fetch_usd_to_cny_rate(timeout=3.0)
+    if rate is None:
+        _FX_RETRY_AFTER[cache_path] = time.monotonic() + _FX_RETRY_SECONDS
+        return
+    _FX_RETRY_AFTER.pop(cache_path, None)
+    cfg.update(
+        usd_to_cny=rate,
+        rate_source=source,
+        rate_updated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+    )
+    entry = {"base": _rate_fields(base), **_rate_fields(cfg)}
+    atomic_write_text(cache_path, json.dumps(entry, ensure_ascii=False, indent=2) + "\n")
 
 
 def ensure_fresh_exchange_rate(
@@ -415,26 +485,29 @@ def ensure_fresh_exchange_rate(
             if max_age_hours is None:
                 refresh_hours = int(settings["pricing"].get("rate_refresh_hours", 24))
 
-    updated_at = str(cfg.get("rate_updated_at") or "").strip()
-    is_fresh = False
-    if updated_at:
-        try:
-            dt = datetime.fromisoformat(updated_at)
-            if dt.tzinfo is None:
-                dt = dt.astimezone()
-            is_fresh = (datetime.now().astimezone() - dt) < timedelta(hours=refresh_hours)
-        except ValueError:
-            is_fresh = False
+    def is_fresh() -> bool:
+        updated = _rate_time(cfg)
+        if updated is None:
+            return False
+        age = datetime.now().astimezone() - updated
+        return timedelta(0) <= age < timedelta(hours=refresh_hours)
 
-    if is_fresh:
+    if is_fresh():
         return cfg
 
-    rate, rate_source = fetch_usd_to_cny_rate(timeout=3.0)
-    if rate is not None:
-        cfg["usd_to_cny"] = rate
-        cfg["rate_source"] = rate_source
-        cfg["rate_updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-        return save_pricing(cfg, config_dir=config_dir, pricing_file=pricing_file)
+    target = resolve_pricing_file(config_dir=config_dir, pricing_file=pricing_file)
+    cache_path = _rate_cache_path(target)
+    try:
+        # A concurrent dashboard refresh may already have fetched the quote.
+        with file_lock(cache_path, timeout=0.2):
+            base = load_pricing(config_dir=config_dir, pricing_file=pricing_file, include_cached_rate=False)
+            cfg.update(_cached_rate(cache_path, base))
+            if is_fresh():
+                return cfg
+            _refresh_rate_cache(cache_path, base, cfg, force=max_age_hours is not None)
+    except OSError:
+        # A busy or unwritable cache must not prevent offline costing or dashboard access.
+        pass
 
     if not cfg.get("rate_updated_at"):
         cfg["usd_to_cny"] = fallback_rate

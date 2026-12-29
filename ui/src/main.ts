@@ -4,6 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { LOCALES, normalizeLanguage, t, tDynamic, type LanguageCode } from './i18n';
+import { version } from '../package.json';
 
 interface UsageBucket {
   calls: number;
@@ -175,7 +176,7 @@ interface DashboardState {
   };
 }
 
-const app = new App({ name: 'Zero-G Offload', version: '3.4.1' }, {});
+const app = new App({ name: 'Zero-G Offload', version }, {});
 
 let currentState: DashboardState | null = null;
 let currentLang: LanguageCode = 'zh-CN';

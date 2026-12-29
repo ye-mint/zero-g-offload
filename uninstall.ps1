@@ -92,4 +92,5 @@ if ($lockedItems.Count -gt 0) {
     Write-Host "Zero-G Offload completely removed from: $resolvedDst" -ForegroundColor Green
 }
 
-Write-Host "If you registered Zero-G Offload in Claude Code (.mcp.json), Codex (~/.codex/config.toml), or Zed/ACP config, remove the 'zero-g-offload' entry manually."
+Write-Host "For the Codex plugin, run 'codex plugin remove zero-g-offload@zero-g-local' and 'codex plugin marketplace remove zero-g-local'."
+Write-Host "For manual Codex MCP setup, run 'codex mcp remove zero_g_offload'. Remove any other client registrations separately."
