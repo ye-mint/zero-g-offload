@@ -2,13 +2,13 @@
 
 # AGY Zero-G Offload · 子代理路由与用量统计
 
-把代码调研、重构和测试交给指定的子代理执行，在同一个面板查看模型、剩余额度和预估费用。Codex 和 Antigravity（反重力）可以共用一份本地安装和调用记录。
+把代码调研、重构和测试交给指定的子代理执行，在同一个面板查看模型、剩余额度和预估费用。Antigravity（反重力）、通用 MCP 客户端、ACP 编辑器和 Codex 可以共用一份安装。
 
 [![Release](https://img.shields.io/badge/release-v3.4.4c-6366f1)](https://github.com/ye-mint/zero-g-offload/releases/tag/v3.4.4c)
 [![CI](https://github.com/ye-mint/zero-g-offload/actions/workflows/ci.yml/badge.svg)](https://github.com/ye-mint/zero-g-offload/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-22a06b)](LICENSE)
 
-[安装](#安装) · [接入 Codex](#接入-codex) · [验证安装](#验证安装) · [任务路由与限额](#任务路由与限额) · [更新日志](CHANGELOG.md) · [贡献者](#贡献者)
+[下载与安装](#安装) · [反重力](#antigravity) · [MCP](#mcp) · [ACP](#acp) · [Codex](#codex) · [验证安装](#验证安装) · [任务路由与限额](#任务路由与限额) · [更新日志](CHANGELOG.md) · [贡献者](#贡献者)
 
 <p align="center">
   <img src="assets/dashboard-overview.png" alt="Zero-G Offload 控制面板，展示今日费用、剩余额度、活动热力图、对话用量和模型配置" width="880" />
@@ -18,6 +18,7 @@
 
 自 v3.4.4c 起，项目的代码优化助手由 Google Gemini 更换为 OpenAI Codex。
 
+- **兼容包**修复 ACP 客户端完成任务后看不到正文的问题，新增通用 MCP、Zed 和 JetBrains 配置导出。反重力安装脚本升级时保留已有配置。
 - 新增 Codex 本地插件安装命令，可从现有目录注册技能和 MCP 工具。
 - ACP 等待命令行子进程或已连接的 HTTP 服务返回时，可以取消当前轮次。取消后仍可在同一会话继续。
 - 用量记录不变时复用统计结果，减少刷新时反复搜索程序路径的开销。服务商和对话明细与所选时间范围保持一致。
@@ -25,23 +26,67 @@
 
 ## 安装
 
-**反重力中已安装 Zero-G Offload？** 进入原安装目录，直接按[接入 Codex](#接入-codex)操作。两个宿主共享 Python 代码、本地凭据、模型路由和每日限额。
+**[下载 v3.4.4c 完整兼容包](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-compat.zip)** · [SHA-256 校验文件](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-compat.zip.sha256)
 
-首次安装需要 Python 3.10 或更高版本。可以下载[预构建安装包](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-plugin.zip)和 [SHA-256 校验文件](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-plugin.zip.sha256)，也可以克隆[项目仓库](https://github.com/ye-mint/zero-g-offload)。两种方式都包含已构建的仪表盘。
+这一个 ZIP 包含反重力插件、MCP 服务、ACP 代理、Codex 安装器和预构建面板。直接解压即可，不用先装原版。发行页保留了最初的 `-plugin.zip` 和原标签对应的源码，用于复现旧版。下面的配置导出命令和 ACP 回复修复需要 **`-compat.zip`** 或包含该修复的源码。
 
-| 使用场景 | 安装步骤 |
+准备 Python 3.10 或更高版本。macOS 和 Linux 可将下文的 `python` 替换为 `python3`。多个客户端可以指向同一安装目录，共享服务商、每日限额和用量记录。**只有使用 Codex 插件才需要 Codex CLI。**
+
+| 你要做什么 | 选择入口 |
 | --- | --- |
-| 仅在 Codex 使用 | 把解压后的目录放在固定位置。在目录内运行 `python -m pip install mcp`，然后按下节说明接入。 |
-| Windows 版 Antigravity | 在解压目录运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`。 |
-| macOS 或 Linux 版 Antigravity | 在解压目录运行 `bash ./install.sh`。下文的 `python` 可按需替换为 `python3`。 |
+| 在反重力侧栏查看面板 | [Antigravity](#antigravity) |
+| 在 Claude Code、WorkBuddy 等客户端查询状态、用量和费用 | [MCP](#mcp) |
+| 在 Zed、JetBrains 或其他编辑器内派单、接收回复、取消任务 | [ACP](#acp) |
+| 在 Codex 中使用技能和工具 | [Codex](#codex) |
+| 在脚本中派单、续接或批处理 | [CLI 与验证](#验证安装) |
 
-Antigravity 默认安装位置是 `~/.gemini/config/plugins/zero-g-offload`。后续命令都在**实际安装目录**执行。升级前请备份 `.env`、`config/` 和 `data/`，合并新配置时检查自定义服务商和模型价格。
+**新用户**请先将解压出的 `zero-g-offload` 放到长期保留、可写的位置。使用反重力安装脚本时，以脚本输出的目标目录为准。**升级**前请备份 `.env`、`config/` 和 `data/`，先解压到另一目录。反重力用户从新目录运行安装脚本。独立安装用户在新目录运行 `python scripts/install_files.py "旧版 zero-g-offload 的完整路径"`，即可保留这三处本地数据。不要直接把整个 ZIP 覆盖到旧目录。
 
-在面板的「模型管理」或 [providers.json](config/providers.json) 中选择服务商。默认配置需要 DeepSeek Harness（`dsh`）和 `DEEPSEEK_API_KEY`。可设置环境变量，或参考[模板](.env.example)将密钥填入本地 `.env`。使用已配置的本地 Ollama 时可以免填密钥。
+在面板的「模型管理」或 [providers.json](config/providers.json) 选择服务商。默认配置需要 DeepSeek Harness（`dsh`）和 `DEEPSEEK_API_KEY`。可设置环境变量，或参考[模板](.env.example)将密钥填入本地 `.env`。使用已配置的本地 Ollama 时可以免填密钥。
 
-## 接入 Codex
+## Antigravity
 
-需要支持 `codex plugin` 命令的 Codex CLI。在准备长期保留的安装目录中运行以下两条命令。
+从解压目录运行对应平台的安装脚本。脚本会检查 Python 和 MCP 依赖，复制插件并为 `monitor` 配置解释器。升级时保留已有配置，只补缺失的文件。
+
+| 平台 | 命令 |
+| --- | --- |
+| Windows PowerShell | `powershell -ExecutionPolicy Bypass -File .\install.ps1` |
+| macOS、Linux | `bash ./install.sh` |
+
+默认安装在 `~/.gemini/config/plugins/zero-g-offload`。在反重力里启用插件，从侧栏打开面板。升级后等待当前任务结束，在插件详情的 MCP 选项卡重启 **monitor**。如果保留了自定义启动命令，请检查 [mcp_config.json](mcp_config.json) 中的 Python 路径。只使用反重力的用户到这里即可。
+
+后续命令都在**实际安装目录**执行。还可以点面板右上角的 **?**，选择目标客户端，直接复制本机配置。切换 Python 环境或移动安装目录后，请重新生成配置。
+
+## MCP
+
+使用支持本地 stdio 的客户端。在固定目录中运行以下命令。反重力已装好相同环境的 MCP 依赖时，可跳过第一行。
+
+```sh
+python -m pip install mcp
+python scripts/zero_g_offload.py export-mcp-config --host mcp --config-only
+```
+
+将输出中 `mcpServers` 下的 `zero-g-offload` 条目合并到客户端配置，保留其他服务。Claude Code 可以使用项目的 `.mcp.json`。只有表单的客户端可分别填写 `command` 和 `args`，每个参数单独填写。配置包含本机绝对路径，请在目标设备上生成。
+
+连接后调用 `get_offload_status`、`get_usage_summary` 检查就绪状态和用量。支持 MCP Apps 的客户端还可以用 `open_dashboard` 打开交互面板。实际派单使用 [ACP](#acp) 或 [CLI](#验证安装)。
+
+## ACP
+
+只用 ACP 时，代理本身仅依赖 Python 标准库和所选服务商。选择对应的一行，在安装目录导出配置。
+
+| 客户端 | 命令 | 接入位置 |
+| --- | --- | --- |
+| [Zed](https://zed.dev/docs/ai/external-agents) | `python scripts/zero_g_offload.py export-mcp-config --host zed --config-only` | 将含 `"type": "custom"` 的代理合并到 `settings.json` 的 `agent_servers`。 |
+| [JetBrains](https://www.jetbrains.com/help/ai-assistant/acp.html) | `python scripts/zero_g_offload.py export-mcp-config --host jetbrains --config-only` | 将代理合并到 `~/.jetbrains/acp.json` 的 `agent_servers`。 |
+| 其他本地 ACP 客户端 | `python scripts/zero_g_offload.py export-mcp-config --host acp --config-only` | 提取代理的 `command` 和 `args`，注册为本地 stdio 进程。 |
+
+选择 `zero-g-offload` 启动会话。代理使用 [ACP v1](https://agentclientprotocol.com/protocol/v1/prompt-turn)，在任务完成时通过 `session/update` 发送正文，然后结束当前轮次。支持取消和在同一工作目录用 `session/resume` 续接，不回放历史消息。只允许远程 HTTP 或 WebSocket 地址的客户端无法直接启动这个本地进程。
+
+首次派单前请检查服务商和权限。默认 `coder` 角色可写工作区。发送任务可能传输项目内容并产生费用。只想检查环境时，运行下方的 [CLI 验证命令](#验证安装)。
+
+## Codex
+
+准备支持 `codex plugin` 命令的 Codex CLI。尚未安装 MCP 依赖时先运行 `python -m pip install mcp`。然后在实际安装目录执行以下命令。
 
 ```sh
 python scripts/install_codex.py
@@ -56,7 +101,7 @@ python scripts/install_codex.py --check
 
 > 用 Zero-G Offload 按服务商汇总本周用量和费用。
 
-如果只需 MCP，运行 `python scripts/zero_g_offload.py export-mcp-config --host codex`，将输出 JSON 中解码后的 `toml` 内容写入 `~/.codex/config.toml`。两种方式任选一种。若已手动注册同名服务，安装器会保留原配置并提示冲突。可先用 `codex mcp get zero_g_offload` 检查现有入口，再决定是否迁移。
+如果只需 MCP，运行 `python scripts/zero_g_offload.py export-mcp-config --host codex --config-only`，将输出的 TOML 合并到 `~/.codex/config.toml`。两种方式任选一种。若已手动注册同名服务，安装器会保留原配置并提示冲突。可先用 `codex mcp get zero_g_offload` 检查现有入口，再决定是否迁移。
 
 ## 验证安装
 
@@ -78,18 +123,6 @@ python scripts/zero_g_offload.py resume --workdir "/path/to/repo" --task-name su
 ```
 
 任务说明较长时可用 `--task-file`，结构化结果可用 `--output-file` 保存。多个独立任务可以通过 `batch --spec tasks.json --max-workers 3` 读取 JSON 任务列表，注意避免同时写入相同文件。更多命令见[技能说明](skills/zero-g-offload/SKILL.md)。
-
-## 各宿主接入方式
-
-| 宿主 | 入口 | 用法 |
-| --- | --- | --- |
-| Antigravity | [mcp_config.json](mcp_config.json) 注册的 `zero-g-offload_monitor` | 从侧栏打开控制面板。升级后进入插件详情的 MCP 选项卡，重启 **monitor**。 |
-| Codex | `zero_g_offload` 和 Zero-G Offload 技能 | 通过 MCP 查询状态和用量，通过 CLI 执行已授权的任务。 |
-| Claude Code 和其他 MCP 客户端 | `export-mcp-config --host claude-code` | 将返回的 `mcpServers` 条目合并到客户端配置。 |
-| Zed、JetBrains 等 ACP 客户端 | `export-mcp-config --host acp` | 启动 [ACP 服务](acp_server/server.py)，使用会话、派单、取消和预检功能。 |
-| 脚本、DeepSeek Harness 和 WorkBuddy | [统一 CLI](scripts/zero_g_offload.py) | 支持派单、续接、批处理、用量查询。可用 `export-mcp-config --host all` 导出所有接入配置。 |
-
-MCP 的 `get_offload_status` 和 `get_usage_summary` 返回精简结果。支持 MCP Apps 的宿主可以用 `open_dashboard` 打开交互面板。纯文本客户端可以直接使用前两个工具。实际派单通过 CLI 或 ACP 进行。
 
 ## 任务路由与限额
 
@@ -120,7 +153,9 @@ MCP 的 `get_offload_status` 和 `get_usage_summary` 返回精简结果。支持
 
 ## 开发与卸载
 
-在源码仓库运行 `python -m unittest discover -s tests -v` 执行测试。在 `ui/` 目录依次运行 `npm ci` 和 `node build.mjs` 重建面板。在仓库根目录运行 `python scripts/package_plugin.py`，可在 `dist/` 生成 ZIP 和校验文件。发布时请使用干净的源码副本。
+在源码仓库运行 `python -m unittest discover -s tests -v` 执行测试。在 `ui/` 目录依次运行 `npm ci` 和 `node build.mjs` 重建面板。在仓库根目录运行 `python scripts/package_plugin.py --output dist/zero-g-offload-v3.4.4c-compat.zip`，可在 `dist/` 生成 ZIP 和校验文件。发布时请使用干净的源码副本。
+
+仅断开 MCP 或 ACP 时，从客户端删除对应的 `zero-g-offload` 条目，保留共用的安装目录。
 
 **仅断开 Codex** 时执行以下命令，保留反重力和其他宿主共用的安装目录。
 

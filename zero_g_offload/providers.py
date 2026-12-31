@@ -518,6 +518,11 @@ def codex_server_config() -> dict[str, Any]:
     }
 
 
+def antigravity_server_config() -> dict[str, Any]:
+    """Bind monitor to the Python environment chosen by the installer."""
+    return {"command": sys.executable, "args": ["${PLUGIN_ROOT}/mcp_server/server.py"]}
+
+
 def build_mcp_client_configs() -> dict[str, Any]:
     """Generate ready-to-copy MCP and ACP client snippets for external host agents."""
     server_script = str((FRAMEWORK_ROOT / "mcp_server" / "server.py").resolve())
@@ -526,10 +531,10 @@ def build_mcp_client_configs() -> dict[str, Any]:
     python_exe = sys.executable
     codex = codex_server_config()
 
-    standard_mcp_entry = {
-        "command": python_exe,
-        "args": [server_script],
-    }
+    standard_mcp_entry = {"command": python_exe, "args": [server_script]}
+    mcp_config = {"mcpServers": {"zero-g-offload": standard_mcp_entry}}
+    agent = {"command": python_exe, "args": [acp_script]}
+    acp_config = {"agent_servers": {"zero-g-offload": agent}}
 
     return {
         "server_script": server_script,
@@ -537,25 +542,19 @@ def build_mcp_client_configs() -> dict[str, Any]:
         "delegate_script": delegate_script,
         "hosts": {
             "antigravity": {
-                "title": "Antigravity (已内置激活)",
-                "note": "通过插件 mcp_config.json 自动挂载为 zero-g-offload_monitor。",
-                "config": {
-                    "mcpServers": {
-                        "monitor": {
-                            "command": "python",
-                            "args": ["${PLUGIN_ROOT}/mcp_server/server.py"],
-                        }
-                    }
-                },
+                "title": "Antigravity",
+                "note": "启用插件后由 mcp_config.json 注册 zero-g-offload_monitor。升级后重启 monitor。",
+                "config": {"mcpServers": {"monitor": antigravity_server_config()}},
+            },
+            "mcp": {
+                "title": "MCP (stdio)",
+                "note": "合并 mcpServers 中的服务，或在客户端填写 command 和 args。MCP 查询状态和用量，派单使用 ACP 或 CLI。",
+                "config": mcp_config,
             },
             "claude-code": {
                 "title": "Claude Code (.mcp.json)",
-                "note": "放入项目根目录 .mcp.json 或 ~/.claude.json 的 mcpServers 中即可共用监控与调度能力。",
-                "config": {
-                    "mcpServers": {
-                        "zero-g-offload": standard_mcp_entry,
-                    }
-                },
+                "note": "将 mcpServers 中的服务合并到项目的 .mcp.json，可查询状态、用量和费用。",
+                "config": mcp_config,
             },
             "codex": {
                 "title": "OpenAI Codex",
@@ -568,25 +567,28 @@ def build_mcp_client_configs() -> dict[str, Any]:
             },
             "acp": {
                 "title": "Agent Client Protocol (ACP · JSON-RPC 2.0 stdio)",
-                "note": "兼容 Zed / JetBrains 等支持 ACP 协议的编辑器与客户端，直接通过 stdio JSON-RPC 2.0 调度任务并查询配额。",
+                "note": "将 command 和 args 注册为本地 ACP 代理。Zed 可用 --host zed，JetBrains 可用 --host jetbrains。",
+                "config": acp_config,
+            },
+            "zed": {
+                "title": "Zed (ACP)",
+                "note": "将 agent_servers 中的自定义代理合并到 Zed 的 settings.json。",
                 "config": {
                     "agent_servers": {
-                        "zero-g-offload": {
-                            "command": python_exe,
-                            "args": [acp_script],
-                        }
+                        "zero-g-offload": {"type": "custom", **agent},
                     }
                 },
             },
+            "jetbrains": {
+                "title": "JetBrains (ACP)",
+                "note": "将 agent_servers 中的代理合并到 ~/.jetbrains/acp.json。",
+                "config": acp_config,
+            },
             "harness-workbuddy": {
-                "title": "DeepSeek Harness / WorkBuddy / 通用 MCP 客户端",
-                "note": "支持标准 MCP stdio 协议的任意客户端均可直接使用下列 JSON，或直接调用统一 CLI。",
-                "config": {
-                    "mcpServers": {
-                        "zero-g-offload": standard_mcp_entry,
-                    }
-                },
-                "cli_example": f'"{python_exe}" "{delegate_script}" run --provider deepseek-harness --workdir "." --task "..."',
+                "title": "DeepSeek Harness / WorkBuddy",
+                "note": "使用下方 MCP 配置，或在安装目录运行 CLI 检查命令。",
+                "config": mcp_config,
+                "cli_example": "python scripts/zero_g_offload.py doctor",
             },
         },
     }

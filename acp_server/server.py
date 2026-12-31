@@ -92,8 +92,15 @@ def _cancelled_prompt() -> dict[str, str]:
 class AcpDispatcher:
     """Stateful JSON-RPC 2.0 request handler for ACP clients with persisted sessions."""
 
-    def __init__(self, sessions_file: Path | None = None) -> None:
+    def __init__(
+        self,
+        sessions_file: Path | None = None,
+        *,
+        notify: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self._explicit_sessions_file = sessions_file
+        self._notify = notify
+        self._acp_v1 = False
         self._lock = threading.Lock()
         self._cancel_events: dict[str, deque[threading.Event]] = {}
         self.sessions: dict[str, dict[str, Any]] = self._load_sessions()
@@ -155,7 +162,14 @@ class AcpDispatcher:
             if cancel_event is None:
                 result = self._dispatch(method, params)
             else:
+                standard = self._acp_v1 and isinstance(params.get("prompt"), list)
+                if standard and req_id is None:
+                    return None
+                if standard:
+                    self._get_session(params)
                 result = self._run_session_prompt(params, cancel_event)
+                if standard and self._notify is not None:
+                    return self._prompt_response(req_id, params["sessionId"], result)
             if req_id is None:
                 return None
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -183,8 +197,60 @@ class AcpDispatcher:
                         if not pending:
                             del self._cancel_events[sid]
 
+    def _prompt_response(
+        self, req_id: Any, sid: str, result: dict[str, Any]
+    ) -> dict[str, Any]:
+        """ACP v1 clients render session/update, then read the terminal stop reason."""
+        reason = result["stopReason"]
+        response = {"jsonrpc": "2.0", "id": req_id}
+        if reason == "error":
+            # "error" is not an ACP StopReason. A failed call is a JSON-RPC error.
+            response["error"] = {
+                "code": -32603,
+                "message": result.get("error_message") or result.get("error_code") or "Offload failed",
+                "data": {"error_code": result.get("error_code") or "SUBAGENT_ERROR"},
+            }
+            return response
+        text = result.get("output") or result.get("error_message")
+        if text and reason != "cancelled" and self._notify is not None:
+            self._notify({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": text},
+                    },
+                },
+            })
+        response["result"] = {"stopReason": reason}
+        return response
+
+    def _get_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        sid = params.get("sessionId")
+        if not isinstance(sid, str) or not sid.strip():
+            raise ValueError("Missing sessionId")
+        with self._lock:
+            if sid not in self.sessions:
+                self.sessions = self._load_sessions()
+            sess = self.sessions.get(sid)
+            if sess is None:
+                raise ValueError(f"Unknown sessionId: {sid}")
+            return dict(sess)
+
     def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "initialize":
+            # Older JSON-RPC callers omit protocolVersion and read result.output directly.
+            self._acp_v1 = "protocolVersion" in params
+            if self._acp_v1:
+                # We persist session state, not a transcript for session/load replay.
+                return {
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "agentInfo": SERVER_INFO,
+                    "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
+                    "authMethods": [],
+                }
             return {
                 "protocolVersion": ACP_PROTOCOL_VERSION,
                 "agentInfo": SERVER_INFO,
@@ -223,17 +289,13 @@ class AcpDispatcher:
             debug_log("acp", "session_new", {"sessionId": sid, "cwd": cwd})
             return {"sessionId": sid}
 
-        if method == "session/load":
-            sid = str(params.get("sessionId") or "").strip()
-            if not sid:
-                raise ValueError("Missing sessionId")
-            with self._lock:
-                if sid not in self.sessions:
-                    self.sessions = self._load_sessions()
-                sess = self.sessions.get(sid)
-            if sess is None:
-                raise ValueError(f"Unknown sessionId: {sid}")
-            return {"sessionId": sid, **sess}
+        if method in ("session/load", "session/resume"):
+            sess = self._get_session(params)
+            if method == "session/resume":
+                if params.get("cwd") and Path(params["cwd"]).resolve() != Path(sess["cwd"]):
+                    raise ValueError("Session belongs to a different working directory")
+                return {}
+            return {"sessionId": params["sessionId"], **sess}
 
         if method == "session/cancel":
             sid = str(params.get("sessionId") or "").strip()
@@ -517,7 +579,6 @@ def run_stdio_loop() -> None:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    dispatcher = AcpDispatcher()
     output_lock = threading.Lock()
 
     def send(response: dict[str, Any] | None) -> None:
@@ -526,6 +587,8 @@ def run_stdio_loop() -> None:
             with output_lock:
                 sys.stdout.write(line)
                 sys.stdout.flush()
+
+    dispatcher = AcpDispatcher(notify=send)
 
     def respond(run: Callable[[], dict[str, Any] | None]) -> None:
         send(run())

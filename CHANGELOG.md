@@ -6,6 +6,22 @@ All notable feature updates and release highlights for **AGY Zero-G Offload** ar
 
 ## [v3.4.4c] - 2026-12-29
 
+### 2026-12-31 · 完整兼容包 / Compatibility ZIP
+
+在同一发行页下载 `zero-g-offload-v3.4.4c-compat.zip`，可直接安装。原标签、`-plugin.zip` 和校验值保持不变。
+
+- **反重力**的 Windows 和 macOS/Linux 安装脚本复用同一套文件清单。升级保留已有的 `.env`、`config/` 和 `data/`，新安装为 `monitor` 记录 Python 解释器路径。
+- **通用 MCP 与 ACP** 新增 `--host mcp`、`--host zed`、`--host jetbrains` 和 `--config-only`。面板按客户端展示配置，复制时排除 CLI 示例。
+- **ACP v1** 在结束当前轮次前发送 `session/update` 正文，修复客户端看不到回复的问题。支持跨进程 `session/resume`，不回放历史。原有字符串请求仍可读取 `result.output`。Python 子进程使用 UTF-8 读写管道。
+
+The complete `-compat.zip` installs on its own. The original tag, `-plugin.zip` and checksum are unchanged.
+
+- **Antigravity** installers use the same file list, keep existing credentials, configuration and data, and bind new installations to the selected Python interpreter.
+- **MCP and ACP** users can export client settings with `--config-only` and dedicated targets for generic MCP, Zed and JetBrains. The dashboard copies configuration separately from the CLI example.
+- **ACP v1** sends the reply through `session/update` before the turn ends. Clients can use `session/resume` across processes without history replay. Legacy string prompts retain `result.output`. Python child processes exchange UTF-8 over their pipes.
+
+### 原版 / Original package
+
 自 v3.4.4c 起，项目的代码优化助手由 Google Gemini 更换为 OpenAI Codex。
 
 - 在现有安装目录运行 `python scripts/install_codex.py`，即可为 **Codex** 注册本地插件、技能和 MCP 服务。用 `--check` 核对注册结果。Codex 与 Antigravity 共用配置和用量记录。

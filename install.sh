@@ -58,36 +58,12 @@ else
   echo "      'mcp' package already installed."
 fi
 
-mkdir -p "$TARGET_DIR"
-RESOLVED_SRC="$(cd "$SOURCE_DIR" && pwd -P)"
-RESOLVED_DST="$(cd "$TARGET_DIR" && pwd -P)"
-
-if [[ "$RESOLVED_SRC" == "$RESOLVED_DST" ]]; then
-  echo "[3/5] Installing in-place at $RESOLVED_DST"
-else
-  echo "[3/5] Installing files to $RESOLVED_DST..."
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a \
-      --exclude='.git' \
-      --exclude='__pycache__' \
-      --exclude='.pytest_cache' \
-      --exclude='data' \
-      --exclude='ui/node_modules' \
-      --exclude='.env' \
-      --exclude='*.log' \
-      "$RESOLVED_SRC/" "$RESOLVED_DST/"
-  else
-    tar -C "$RESOLVED_SRC" \
-      --exclude='.git' \
-      --exclude='__pycache__' \
-      --exclude='.pytest_cache' \
-      --exclude='data' \
-      --exclude='ui/node_modules' \
-      --exclude='.env' \
-      --exclude='*.log' \
-      -cf - . | tar -C "$RESOLVED_DST" -xf -
-  fi
+if [[ "$SKIP_UI_BUILD" == "0" && ! -f "$SOURCE_DIR/ui/dist/dashboard.html" ]]; then
+  (cd "$SOURCE_DIR/ui" && npm ci --no-audit --no-fund && node build.mjs)
 fi
+echo "[3/5] Installing files to $TARGET_DIR..."
+"$PYTHON_BIN" "$SOURCE_DIR/scripts/install_files.py" "$TARGET_DIR"
+RESOLVED_DST="$(cd "$TARGET_DIR" && pwd -P)"
 
 ENV_PATH="$RESOLVED_DST/.env"
 if [[ ! -f "$ENV_PATH" ]]; then
@@ -121,18 +97,14 @@ else
   echo "[4/5] .env ready at $ENV_PATH"
 fi
 
-DIST_HTML="$RESOLVED_DST/ui/dist/dashboard.html"
-if [[ "$SKIP_UI_BUILD" == "0" && ! -f "$DIST_HTML" ]] && command -v npm >/dev/null 2>&1; then
-  (cd "$RESOLVED_DST/ui" && npm install --no-audit --no-fund && node build.mjs)
-fi
-
 echo "[5/5] Running Zero-G Offload environment check..."
 "$PYTHON_BIN" "$RESOLVED_DST/scripts/zero_g_offload.py" doctor || true
 echo ""
 echo "Installation complete!"
 echo " - Plugin path : $RESOLVED_DST"
 echo " - Config file : $RESOLVED_DST/config/settings.jsonc"
-echo " - To connect Codex, run the following command"
+echo " - Antigravity: enable the plugin or restart monitor after an upgrade."
+echo " - Other clients (optional): choose mcp, acp, zed or jetbrains."
+echo "   $PYTHON_BIN \"$RESOLVED_DST/scripts/zero_g_offload.py\" export-mcp-config --host mcp --config-only"
+echo " - Codex only (optional)"
 echo "   $PYTHON_BIN \"$RESOLVED_DST/scripts/install_codex.py\""
-echo " - To export MCP/ACP snippets for other clients, run"
-echo "   $PYTHON_BIN \"$RESOLVED_DST/scripts/zero_g_offload.py\" export-mcp-config --host all"

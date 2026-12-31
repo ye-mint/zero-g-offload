@@ -66,7 +66,9 @@ def run_process_with_idle_timeout(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=str(cwd),
-        env=env,
+        # Both ends of these pipes use UTF-8, even if the host set a legacy
+        # console encoding. Limit the override to the child process.
+        env={**env, "PYTHONIOENCODING": "utf-8"},
         bufsize=0,
         start_new_session=os.name == "posix",
     )

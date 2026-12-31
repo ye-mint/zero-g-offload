@@ -834,6 +834,35 @@ class TestUniversalPluginFramework(unittest.TestCase):
             self.assertEqual(codex_cli.call_count, 2)
         self.assertFalse(market.exists())
 
+    def test_export_client_ready_mcp_and_acp_configs(self) -> None:
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-local-never-export", encoding="utf-8")
+        rc, all_hosts = self.run_cli(["export-mcp-config"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("sk-local-never-export", json.dumps(all_hosts))
+        for host in ("mcp", "claude-code", "harness-workbuddy", "acp", "zed", "jetbrains", "antigravity"):
+            with self.subTest(host=host):
+                rc, config = self.run_cli(["export-mcp-config", "--host", host, "--config-only"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(config, all_hosts["hosts"][host]["config"])
+                acp = host in ("acp", "zed", "jetbrains")
+                key = "agent_servers" if acp else "mcpServers"
+                self.assertEqual(set(config), {key})
+                entry = config[key]["monitor" if host == "antigravity" else "zero-g-offload"]
+                self.assertEqual(entry["command"], sys.executable)
+                script = "acp_server/server.py" if acp else "mcp_server/server.py"
+                self.assertEqual(len(entry["args"]), 1)
+                path = entry["args"][0].replace("${PLUGIN_ROOT}", str(PLUGIN_ROOT))
+                self.assertEqual(Path(path), PLUGIN_ROOT / script)
+                self.assertEqual(entry.get("type"), "custom" if host == "zed" else None)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["export-mcp-config", "--host", "codex", "--config-only"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue(), all_hosts["hosts"]["codex"]["toml"])
+        rc, error = self.run_cli(["export-mcp-config", "--config-only"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(error["status"], "error")
+
     def test_export_mcp_config_and_mcp_server_tools(self) -> None:
         rc_exp, exp = self.run_cli(["export-mcp-config", "--host", "all"])
         self.assertEqual(rc_exp, 0)
@@ -1050,6 +1079,84 @@ class TestUniversalPluginFramework(unittest.TestCase):
         )
         self.assertEqual(deny_resp["result"]["stopReason"], "refusal")
         self.assertEqual(deny_resp["result"]["recovery_scope"], "session")
+
+    def test_acp_v1_stdio_delivers_text_before_end_turn(self) -> None:
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        rc, cfg = self.run_cli(["export-mcp-config", "--host", "zed", "--config-only"])
+        self.assertEqual(rc, 0)
+        agent = cfg["agent_servers"]["zero-g-offload"]
+        cwd = str(self.workdir)
+        session = AcpDispatcher().handle_request({
+            "id": 1, "method": "session/new", "params": {"cwd": cwd, "role": "researcher"},
+        })
+        sid = session["result"]["sessionId"]
+        prompt = {"sessionId": sid, "prompt": [{"type": "text", "text": "检查 ★"}]}
+        calls = [
+            ("initialize", {"protocolVersion": 1, "clientCapabilities": {}}),
+            ("session/resume", {"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+            ("session/prompt", prompt),
+            ("session/prompt", {**prompt, "sessionId": "does-not-exist"}),
+            ("session/resume", {"sessionId": sid, "cwd": str(self.root), "mcpServers": []}),
+            ("session/prompt", {"sessionId": sid, "prompt": "legacy text request"}),
+        ]
+        data = "".join(
+            json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
+            for i, (method, params) in enumerate(calls, start=1)
+        ).encode()
+        proc = subprocess.run(
+            [agent["command"], *agent["args"]], cwd=cwd, input=data,
+            capture_output=True, timeout=20, env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        replies = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual([r.get("id") for r in replies], [1, 2, None, 3, 4, 5, 6])
+        self.assertEqual(replies[0]["result"]["agentCapabilities"], {"sessionCapabilities": {"resume": {}}})
+        self.assertEqual(replies[1]["result"], {})
+        self.assertEqual(replies[2], {
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": sid, "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "完成摘要：测试通过。"},
+            }},
+        })
+        self.assertEqual(replies[3]["result"], {"stopReason": "end_turn"})
+        self.assertEqual(replies[4]["error"]["code"], -32602)
+        self.assertEqual(replies[5]["error"]["code"], -32602)
+        self.assertEqual(replies[6]["result"]["output"], "完成摘要：测试通过。")
+        self.assertEqual(len(load_usage_records()), 2)
+
+    def test_acp_v1_refusal_failed_call_and_cancellation(self) -> None:
+        updates = []
+        dispatcher = AcpDispatcher(notify=updates.append)
+
+        def rpc(method, **params):
+            return dispatcher.handle_request({"id": 1, "method": method, "params": params})
+
+        rpc("initialize", protocolVersion=1)
+        sid = rpc("session/new", cwd=str(self.workdir), mcpServers=[])["result"]["sessionId"]
+        params = {"sessionId": sid, "prompt": [{"type": "text", "text": "test"}]}
+        self.assertIsNone(dispatcher.handle_request({"method": "session/prompt", "params": params}))
+        self.assertEqual(load_usage_records(), [])
+        save_policy({**load_policy(), "permission_mode": "read-only"})
+        refusal = rpc("session/prompt", **params)
+        self.assertEqual(refusal["result"], {"stopReason": "refusal"})
+        self.assertEqual(len(updates), 1)
+        self.assertTrue(updates.pop()["params"]["update"]["content"]["text"])
+        self.assertEqual(load_usage_records(), [])
+
+        run = dispatcher.prepare_request({"id": 2, "method": "session/prompt", "params": params})
+        dispatcher.handle_request({"method": "session/cancel", "params": {"sessionId": sid}})
+        self.assertEqual(run()["result"], {"stopReason": "cancelled"})
+        self.assertEqual(updates, [])
+        self.assertEqual(load_usage_records(), [])
+
+        self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
+        with patch.dict(os.environ, {"MOCK_SCENARIO": "missing_credential"}):
+            failure = rpc("session/prompt", role="researcher", **params)
+        self.assertEqual(failure["error"]["code"], -32603)
+        self.assertIn("MISSING_CREDENTIAL", failure["error"]["data"]["error_code"])
+        self.assertTrue(failure["error"]["message"])
+        self.assertEqual(updates, [])
 
     def test_acp_stdio_cancels_running_prompt_and_preserves_next_turn(self) -> None:
         self.env_file.write_text("DEEPSEEK_API_KEY=sk-test\n", encoding="utf-8")
@@ -2364,6 +2471,83 @@ class TestUniversalPluginFramework(unittest.TestCase):
         self.assertIn("roleRoutingBar", html)
         self.assertIn("priceInputPer1M", html)
 
+    def test_antigravity_upgrade_preserves_local_state_and_binds_python(self) -> None:
+        from scripts.install_files import install_files
+
+        target = self.root / "安装 目录"
+        install_files(target)
+        manifest = target / "mcp_config.json"
+        monitor = json.loads(manifest.read_bytes())["mcpServers"]["monitor"]
+        self.assertEqual(monitor["command"], sys.executable)
+        self.assertEqual(monitor["args"], ["${PLUGIN_ROOT}/mcp_server/server.py"])
+        self.assertFalse((target / ".env").exists())
+        self.assertFalse((target / "data").exists())
+        self.assertFalse((target / "dist").exists())
+        self.assertFalse((target / ".git").exists())
+        local = {
+            ".env": b"DEEPSEEK_API_KEY=keep-this\n",
+            "data/usage_history.jsonl": b'{"local":true}\n',
+            "config/settings.jsonc": b'// my policy\n{}',
+            "config/providers.json": b'{"providers":{}}',
+            "config/pricing.json": b'{"local":true}',
+            "mcp_config.json": b'{"mcpServers":{"monitor":{"command":"my-custom-python"}}}',
+        }
+        for name, contents in local.items():
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+        (target / "config/roles.json").unlink()
+        (target / "acp_server/server.py").write_bytes(b"# old")
+        with contextlib.redirect_stdout(io.StringIO()):
+            install_files(target)
+            install_files(target, source=target)
+        for name, contents in local.items():
+            self.assertEqual((target / name).read_bytes(), contents)
+        for name in ("config/roles.json", "acp_server/server.py"):
+            self.assertEqual((target / name).read_bytes(), (PLUGIN_ROOT / name).read_bytes())
+
+    def test_native_antigravity_installer_from_release_zip(self) -> None:
+        import shutil
+        import zipfile
+        from scripts.package_plugin import build_plugin_bundle
+
+        archive = self.root / "plugin.zip"
+        build_plugin_bundle(output_path=archive)
+        temporary = self.root / "extracted files"
+        with zipfile.ZipFile(archive) as package:
+            package.extractall(temporary)
+        source = temporary / "zero-g-offload"
+        target = self.root / "插件 [install]"
+        env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+        if os.name == "nt":
+            cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                   "-File", "install.ps1", "-TargetDir", str(target)]
+        else:
+            cmd = ["bash", "./install.sh", "--target-dir", str(target)]
+        # Never let an installer add packages to a different Python in a test.
+        binary = shutil.which("python" if os.name == "nt" else "python3", path=env["PATH"])
+        if not binary or not Path(binary).samefile(sys.executable):
+            self.skipTest("Installer would use another Python environment")
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                proc = subprocess.run(cmd, cwd=source, env=env, capture_output=True, timeout=45)
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+                self.assertIn(b"Installation complete!", proc.stdout)
+                self.assertEqual((target / "ui/dist/dashboard.html").read_bytes(),
+                                 (source / "ui/dist/dashboard.html").read_bytes())
+                monitor = json.loads((target / "mcp_config.json").read_bytes())["mcpServers"]["monitor"]
+                self.assertTrue(Path(monitor["command"]).samefile(sys.executable))
+                if attempt == 0:
+                    self.assertEqual((target / ".env").read_bytes(), (source / ".env.example").read_bytes())
+                    (target / ".env").write_bytes(b"DEEPSEEK_API_KEY=keep-local\n")
+                    (target / "config/settings.jsonc").write_bytes(b'// keep\n{}')
+                    (target / "data").mkdir(exist_ok=True)
+                    (target / "data/usage_history.jsonl").write_bytes(b'{"keep":true}\n')
+                else:
+                    self.assertEqual((target / ".env").read_bytes(), b"DEEPSEEK_API_KEY=keep-local\n")
+                    self.assertEqual((target / "config/settings.jsonc").read_bytes(), b'// keep\n{}')
+                    self.assertEqual((target / "data/usage_history.jsonl").read_bytes(), b'{"keep":true}\n')
+
     def test_package_plugin_release_bundle_excludes_secrets(self) -> None:
         import zipfile
         from scripts.package_plugin import build_plugin_bundle
@@ -2379,6 +2563,9 @@ class TestUniversalPluginFramework(unittest.TestCase):
             names = set(zf.namelist())
         self.assertIn("zero-g-offload/plugin.json", names)
         self.assertIn("zero-g-offload/CHANGELOG.md", names)
+        for script in ("install.ps1", "install.sh", "scripts/install_files.py", "scripts/zero_g_offload.py",
+                       "mcp_server/server.py", "acp_server/server.py"):
+            self.assertIn("zero-g-offload/" + script, names)
         self.assertIn("zero-g-offload/scripts/install_codex.py", names)
         self.assertIn("zero-g-offload/skills/zero-g-offload/SKILL.md", names)
         self.assertIn("zero-g-offload/ui/dist/dashboard.html", names)

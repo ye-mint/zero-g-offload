@@ -2,13 +2,13 @@
 
 # AGY Zero-G Offload · Subagent Router
 
-Delegate a codebase survey, a refactor, or a test run to a configured agent. Check the provider, quota, and estimated cost before starting the next task. Codex and Antigravity can use the same local installation and usage history.
+Delegate a codebase survey, a refactor, or a test run to a configured agent. Check the provider, quota, and estimated cost before starting the next task. Antigravity, MCP clients, ACP editors and Codex can share one installation.
 
 [![Release](https://img.shields.io/badge/release-v3.4.4c-6366f1)](https://github.com/ye-mint/zero-g-offload/releases/tag/v3.4.4c)
 [![CI](https://github.com/ye-mint/zero-g-offload/actions/workflows/ci.yml/badge.svg)](https://github.com/ye-mint/zero-g-offload/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-22a06b)](LICENSE)
 
-[Install](#install) · [Codex](#codex) · [Quick check](#quick-check) · [Routing and limits](#routing-and-limits) · [Changelog](CHANGELOG.md) · [Contributors](#contributors)
+[Download and install](#install) · [Antigravity](#antigravity) · [MCP](#mcp) · [ACP](#acp) · [Codex](#codex) · [Quick check](#quick-check) · [Routing and limits](#routing-and-limits) · [Changelog](CHANGELOG.md) · [Contributors](#contributors)
 
 <p align="center">
   <img src="assets/dashboard-overview.png" alt="Zero-G Offload dashboard with daily cost, remaining quota, activity, conversations, and model settings" width="880" />
@@ -18,6 +18,7 @@ Delegate a codebase survey, a refactor, or a test run to a configured agent. Che
 
 Starting with v3.4.4c, OpenAI Codex takes over from Google Gemini as the project's code optimization assistant.
 
+- The **compatibility ZIP** restores visible replies in ACP clients, exports settings for MCP, Zed and JetBrains, and keeps existing configuration during Antigravity upgrades.
 - Install a local Codex plugin with a skill and MCP tools from an existing Zero-G Offload folder.
 - Cancel a running ACP turn while a CLI process or an established HTTP request is waiting for a response. The next turn can use the same session.
 - Refresh the dashboard without rebuilding unchanged usage totals or repeatedly scanning the executable search path. Provider and conversation breakdowns now follow the requested period.
@@ -25,23 +26,67 @@ Starting with v3.4.4c, OpenAI Codex takes over from Google Gemini as the project
 
 ## Install
 
-**Already using Zero-G Offload in Antigravity?** Open the installed folder and go straight to [Codex](#codex). Both clients will share the Python code, local credentials, provider routing, and daily limits.
+**[Download the complete v3.4.4c compatibility ZIP](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-compat.zip)** · [SHA-256 checksum](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-compat.zip.sha256)
 
-For a new install, use Python 3.10 or later. Download the [prebuilt ZIP](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-plugin.zip) and [SHA-256 checksum](https://github.com/ye-mint/zero-g-offload/releases/download/v3.4.4c/zero-g-offload-v3.4.4c-plugin.zip.sha256), or clone the [repository](https://github.com/ye-mint/zero-g-offload). The dashboard is already built.
+This one archive includes the Antigravity plugin, MCP server, ACP agent, Codex installer and prebuilt dashboard. You can install it directly. The original `-plugin.zip` and tagged source remain available for reproducibility. Use **`-compat.zip`** or the corresponding newer source for the configuration commands and ACP reply fix below.
 
-| Where you want to run it | Setup |
+Use Python 3.10 or later. On macOS or Linux, substitute `python3` if needed. Multiple clients can share providers, daily quotas and usage history by pointing to the same installed folder. **Only the Codex plugin needs the Codex CLI.**
+
+| What you want to do | Start here |
 | --- | --- |
-| Codex only | Keep the extracted folder in a permanent location. From that folder, run `python -m pip install mcp`, then follow [Codex](#codex). |
-| Antigravity on Windows | Run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from the extracted folder. |
-| Antigravity on macOS or Linux | Run `bash ./install.sh` from the extracted folder. Use `python3` in the examples if needed. |
+| Open the dashboard in the Antigravity sidebar | [Antigravity](#antigravity) |
+| Check readiness, usage and cost from Claude Code, WorkBuddy or another client | [MCP](#mcp) |
+| Send prompts, read replies and cancel tasks from Zed, JetBrains or another editor | [ACP](#acp) |
+| Use the skill and tools in Codex | [Codex](#codex) |
+| Run, resume or batch tasks from a script | [CLI and checks](#quick-check) |
 
-The Antigravity installers default to `~/.gemini/config/plugins/zero-g-offload`. Run the remaining commands from the **installed** folder. To upgrade an existing installation, preserve `.env`, `config/`, and `data/` before replacing files. Review any custom provider or pricing changes before merging new defaults.
+**First install.** Extract `zero-g-offload` to a permanent, writable folder. If you use the Antigravity installer, work from the destination it prints. **Upgrading.** Back up `.env`, `config/` and `data/`. Extract the new ZIP separately. Run the Antigravity installer from that new folder or, for a standalone installation, run `python scripts/install_files.py "/path/to/existing/zero-g-offload"` there. These steps preserve local configuration. Extracting the archive directly over the existing directory can overwrite your settings.
 
 Choose a provider in **Model Management** or [providers.json](config/providers.json). The default provider needs DeepSeek Harness (`dsh`) and `DEEPSEEK_API_KEY`. Supply credentials through environment variables or a local `.env` based on [the template](.env.example). A configured local Ollama endpoint can run without an API key.
 
+## Antigravity
+
+Run the installer from the extracted folder. It checks Python and the MCP dependency, copies the plugin and configures the Python interpreter for `monitor`. On upgrade it keeps existing configuration files and adds missing defaults.
+
+| Platform | Command |
+| --- | --- |
+| Windows PowerShell | `powershell -ExecutionPolicy Bypass -File .\install.ps1` |
+| macOS or Linux | `bash ./install.sh` |
+
+The default destination is `~/.gemini/config/plugins/zero-g-offload`. Enable the plugin and open the dashboard from the sidebar. After an upgrade, wait for active tasks to finish, then restart **monitor** in the plugin's MCP tab. If you kept a custom command, check its Python path in [mcp_config.json](mcp_config.json). Antigravity users can stop here.
+
+Run subsequent commands in the **installed folder**. You can also click **?** in the dashboard, select a client and copy the local configuration. Regenerate the settings if the folder or Python environment changes.
+
+## MCP
+
+Use a client that supports local stdio servers. Skip the first line if you already installed the MCP SDK in this Python environment.
+
+```sh
+python -m pip install mcp
+python scripts/zero_g_offload.py export-mcp-config --host mcp --config-only
+```
+
+Merge the `zero-g-offload` entry under `mcpServers` into the client configuration. Keep any other servers. Claude Code can use the project's `.mcp.json`. If your client offers a form, enter `command` and each argument in `args` separately. Generate the configuration on the machine that will run it because it includes absolute paths.
+
+Call `get_offload_status` and `get_usage_summary` to check readiness and usage. Hosts with MCP Apps support can open the interactive panel with `open_dashboard`. Use [ACP](#acp) or the [CLI](#quick-check) to launch tasks.
+
+## ACP
+
+For ACP alone, the agent needs only the Python standard library and your chosen provider. Run the command for your client from the installed folder.
+
+| Client | Command | Where it goes |
+| --- | --- | --- |
+| [Zed](https://zed.dev/docs/ai/external-agents) | `python scripts/zero_g_offload.py export-mcp-config --host zed --config-only` | Merge the agent with `"type": "custom"` into `agent_servers` in `settings.json`. |
+| [JetBrains](https://www.jetbrains.com/help/ai-assistant/acp.html) | `python scripts/zero_g_offload.py export-mcp-config --host jetbrains --config-only` | Merge the agent into `agent_servers` in `~/.jetbrains/acp.json`. |
+| Other local ACP clients | `python scripts/zero_g_offload.py export-mcp-config --host acp --config-only` | Register the agent's `command` and `args` as a local stdio process. |
+
+Select `zero-g-offload` to start a session. The [ACP v1](https://agentclientprotocol.com/protocol/v1/prompt-turn) agent delivers the final text in a `session/update` notification before ending the turn. It supports cancellation and `session/resume` in the same working directory without replaying message history. Clients limited to remote HTTP or WebSocket URLs cannot start this local process directly.
+
+Before sending a prompt, check the chosen provider and permissions. The default `coder` role can write to the workspace. A task may send project content to the provider and incur charges. To check setup without running a model, use the [CLI checks](#quick-check).
+
 ## Codex
 
-Use a Codex CLI with `codex plugin` support. Run both commands from the folder you intend to keep.
+Use a Codex CLI with `codex plugin` support. Install the MCP dependency with `python -m pip install mcp` if needed. Run the following commands in the installed folder.
 
 ```sh
 python scripts/install_codex.py
@@ -56,7 +101,7 @@ Start a new Codex chat and try one of these prompts.
 
 > Show this week's Zero-G Offload usage, grouped by provider.
 
-For a manual MCP-only setup, run `python scripts/zero_g_offload.py export-mcp-config --host codex` and copy the decoded `toml` value into `~/.codex/config.toml`. Choose one registration method. If a manual `zero_g_offload` service exists, the installer will leave it in place and report the conflict. Inspect it with `codex mcp get zero_g_offload` before deciding whether to migrate.
+For a manual MCP-only setup, run `python scripts/zero_g_offload.py export-mcp-config --host codex --config-only` and merge the printed TOML into `~/.codex/config.toml`. Choose one registration method. If a manual `zero_g_offload` service exists, the installer will leave it in place and report the conflict. Inspect it with `codex mcp get zero_g_offload` before deciding whether to migrate.
 
 ## Quick check
 
@@ -78,18 +123,6 @@ python scripts/zero_g_offload.py resume --workdir "/path/to/repo" --task-name su
 ```
 
 Use `--task-file` for longer instructions and `--output-file` for structured results. For independent tasks, pass a JSON task list to `batch --spec tasks.json --max-workers 3`. Avoid overlapping writes. See the [skill](skills/zero-g-offload/SKILL.md) for more commands.
-
-## Host integrations
-
-| Host | Entry point | What it does |
-| --- | --- | --- |
-| Antigravity | `zero-g-offload_monitor` from [mcp_config.json](mcp_config.json) | Open the dashboard. After upgrading, restart **monitor** in the plugin's MCP tab. |
-| Codex | `zero_g_offload` and the Zero-G Offload skill | Inspect cost and readiness over MCP, execute authorized tasks through the CLI. |
-| Claude Code and other MCP clients | `export-mcp-config --host claude-code` | Merge the returned `mcpServers` entry into the client configuration. |
-| Zed, JetBrains and other ACP clients | `export-mcp-config --host acp` | Start [the ACP server](acp_server/server.py) for sessions, prompts, cancellation and preflight. |
-| Scripts, DeepSeek Harness and WorkBuddy | [CLI](scripts/zero_g_offload.py) | Run, resume, batch, inspect usage, or export all host snippets with `export-mcp-config --host all`. |
-
-The MCP tools `get_offload_status` and `get_usage_summary` return compact results. `open_dashboard` also serves an interactive panel on hosts with MCP Apps support. Use the compact tools in text-only clients. Use the CLI or ACP to launch tasks.
 
 ## Routing and limits
 
@@ -120,7 +153,9 @@ Costs are estimates calculated from token counts and the current catalog. Local 
 
 ## Development and removal
 
-From a source checkout, run `python -m unittest discover -s tests -v`. To rebuild the panel, run `npm ci` and `node build.mjs` inside `ui/`. From the repository root, `python scripts/package_plugin.py` builds the ZIP and checksum in `dist/`. Use a clean checkout for releases.
+From a source checkout, run `python -m unittest discover -s tests -v`. To rebuild the panel, run `npm ci` and `node build.mjs` inside `ui/`. From the repository root, `python scripts/package_plugin.py --output dist/zero-g-offload-v3.4.4c-compat.zip` builds the ZIP and checksum in `dist/`. Use a clean checkout for releases.
+
+To disconnect an MCP or ACP client, remove its `zero-g-offload` entry and keep the shared installation.
 
 To disconnect **only Codex**, run these commands. They leave the shared installation in place.
 

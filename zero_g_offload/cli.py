@@ -548,6 +548,16 @@ def cmd_usage(args: argparse.Namespace) -> int:
 
 def cmd_export_mcp_config(args: argparse.Namespace) -> int:
     configs = build_mcp_client_configs()
+    if args.config_only:
+        if args.host == "all":
+            _emit_json({"status": "error", "error_message": "--config-only requires one --host"})
+            return 2
+        host = configs["hosts"][args.host]
+        if "toml" in host:
+            print(host["toml"], end="")
+        else:
+            print(json.dumps(host["config"], ensure_ascii=False, indent=2))
+        return 0
     if args.host == "all":
         _emit_json({"status": "ok", **configs})
         return 0
@@ -1542,12 +1552,16 @@ def build_parser(defaults: dict[str, Any]) -> argparse.ArgumentParser:
     p_usage.add_argument("--telemetry-file", help="Custom telemetry JSONL file path.")
     p_usage.add_argument("--pricing-file", help="Custom pricing.json file path.")
 
-    p_export = sub.add_parser("export-mcp-config", help="Export MCP server config for external host agents.")
+    p_export = sub.add_parser("export-mcp-config", help="Export local MCP or ACP client settings.")
     p_export.add_argument(
         "--host",
-        choices=["all", "antigravity", "claude-code", "codex", "acp", "harness-workbuddy"],
+        choices=["all", "antigravity", "mcp", "claude-code", "codex", "acp", "zed", "jetbrains", "harness-workbuddy"],
         default="all",
         help="Target host agent.",
+    )
+    p_export.add_argument(
+        "--config-only", action="store_true",
+        help="Print only one client's JSON configuration or Codex TOML, without the response wrapper.",
     )
 
     p_tasks = sub.add_parser("tasks", help="List tracked task sessions under --workdir.")

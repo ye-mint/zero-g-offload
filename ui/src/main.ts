@@ -447,6 +447,8 @@ function applyStaticTranslations(lang: LanguageCode): void {
 
   // Help Modal labels
   el<HTMLHeadingElement>('helpModalTitle').textContent = t(lang, 'helpModalTitle');
+  el<HTMLLabelElement>('helpHostLabel').textContent = t(lang, 'helpHostLabel');
+  el<HTMLButtonElement>('helpCopyBtn').textContent = t(lang, 'btnCopy');
   el<HTMLButtonElement>('helpModalCloseBtn').textContent = t(lang, 'btnClose');
   if (!localizedToastRenderers.has('helpModalToast')) {
     el<HTMLDivElement>('helpModalToast').textContent = t(lang, 'helpModalHint');
@@ -1429,62 +1431,58 @@ function closeApiModal(): void {
 
 function openHelpModal(): void {
   if (!currentState) return;
-  helpModalOpen = true;
-  const container = el<HTMLDivElement>('helpHostsContainer');
-  container.innerHTML = '';
   const hosts = currentState.mcp_exports?.hosts || {};
+  const selector = el<HTMLSelectElement>('helpHostSelect');
+  const previous = selector.value;
+  selector.replaceChildren();
   for (const [hostKey, info] of Object.entries(hosts)) {
-    const localizedTitle = tDynamic(currentLang, `helpHost_${hostKey}_title`, info.title);
-    const localizedNote = tDynamic(currentLang, `helpHost_${hostKey}_note`, info.note);
-
-    const box = document.createElement('div');
-    box.className = 'card';
-    box.style.padding = '10px 12px';
-
-    const top = document.createElement('div');
-    top.className = 'card-top';
-    const title = document.createElement('span');
-    title.style.fontSize = '12.5px';
-    title.textContent = localizedTitle;
-
-    const snippet = info.toml
-      ? info.toml
-      : info.cli_example
-        ? `${JSON.stringify(info.config, null, 2)}\n\n# CLI:\n${info.cli_example}`
-        : JSON.stringify(info.config, null, 2);
-
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'btn sm';
-    copyBtn.textContent = t(currentLang, 'btnCopy');
-    copyBtn.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(snippet).then(() => {
-        setLocalizedToast(
-          'helpModalToast',
-          (lang) => t(lang, 'toastCopied', { title: tDynamic(lang, `helpHost_${hostKey}_title`, info.title) }),
-          'ok',
-        );
-      });
-    });
-    top.append(title, copyBtn);
-
-    const note = document.createElement('div');
-    note.className = 'metric-sub';
-    note.textContent = localizedNote;
-
-    const pre = document.createElement('pre');
-    pre.className = 'code-block';
-    pre.textContent = snippet;
-
-    box.append(top, note, pre);
-    container.appendChild(box);
+    const title = tDynamic(currentLang, `helpHost_${hostKey}_title`, info.title);
+    selector.add(new Option(title, hostKey));
   }
+  if (hosts[previous]) selector.value = previous;
+  helpModalOpen = true;
+  renderHelpConfig();
   el<HTMLDivElement>('helpModalBackdrop').classList.add('open');
+  selector.focus();
+}
+
+function renderHelpConfig(): void {
+  const host = el<HTMLSelectElement>('helpHostSelect').value;
+  const info = currentState?.mcp_exports?.hosts[host];
+  if (!info) return;
+  el<HTMLDivElement>('helpHostNote').textContent = tDynamic(currentLang, `helpHost_${host}_note`, info.note);
+  el<HTMLSpanElement>('helpConfigFormat').textContent = info.toml ? 'TOML' : 'JSON';
+  el<HTMLPreElement>('helpConfigText').textContent = info.toml ?? JSON.stringify(info.config, null, 2);
+  el<HTMLDivElement>('helpCliSection').hidden = !info.cli_example;
+  el<HTMLPreElement>('helpCliText').textContent = info.cli_example ?? '';
+  setToast('helpModalToast', t(currentLang, 'helpModalHint'));
+}
+
+async function copyHelpConfig(): Promise<void> {
+  const selector = el<HTMLSelectElement>('helpHostSelect');
+  const host = selector.value;
+  const title = selector.selectedOptions[0]?.text ?? host;
+  const block = el<HTMLPreElement>('helpConfigText');
+  const text = block.textContent;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (helpModalOpen && selector.value === host) {
+      setToast('helpModalToast', t(currentLang, 'toastCopied', { title }), 'ok');
+    }
+  } catch {
+    // Embedded MCP Apps may deny clipboard access. Select only the configuration.
+    if (!helpModalOpen || selector.value !== host) return;
+    block.focus();
+    window.getSelection()?.selectAllChildren(block);
+    setToast('helpModalToast', t(currentLang, 'helpCopyManually'));
+  }
 }
 
 function closeHelpModal(): void {
   helpModalOpen = false;
   el<HTMLDivElement>('helpModalBackdrop').classList.remove('open');
+  el<HTMLButtonElement>('helpBtn').focus();
 }
 
 async function saveModalApi(): Promise<void> {
@@ -1769,6 +1767,8 @@ function setupListeners(): void {
   el<HTMLButtonElement>('refreshBtn').addEventListener('click', () => void refreshState());
   el<HTMLButtonElement>('settingsBtn').addEventListener('click', openSettingsModal);
   el<HTMLButtonElement>('helpBtn').addEventListener('click', openHelpModal);
+  el<HTMLSelectElement>('helpHostSelect').addEventListener('change', renderHelpConfig);
+  el<HTMLButtonElement>('helpCopyBtn').addEventListener('click', () => void copyHelpConfig());
 
   el<HTMLButtonElement>('currencyToggleBtn').addEventListener('click', () => {
     const cur = currentState?.pricing?.display_currency || currentState?.settings?.ui?.display_currency || 'CNY';

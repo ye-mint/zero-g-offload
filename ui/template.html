@@ -1053,13 +1053,28 @@
 
   <!-- 跨 Agent 接入帮助弹窗 -->
   <div id="helpModalBackdrop" class="modal-backdrop">
-    <div class="modal-dialog" role="dialog" aria-modal="true" style="max-width:600px;">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="helpModalTitle" style="max-width:600px;">
       <div class="modal-header">
         <h2 id="helpModalTitle" class="modal-title">-</h2>
         <button id="helpModalCloseBtn" class="btn sm" type="button">关闭</button>
       </div>
-      <div class="toast" id="helpModalToast"></div>
-      <div id="helpHostsContainer" class="form-stack"></div>
+      <div class="field">
+        <label id="helpHostLabel" for="helpHostSelect"></label>
+        <select id="helpHostSelect"></select>
+      </div>
+      <div id="helpHostNote" class="toast"></div>
+      <div>
+        <div class="card-top">
+          <span id="helpConfigFormat"></span>
+          <button id="helpCopyBtn" class="btn sm" type="button"></button>
+        </div>
+        <pre class="code-block" id="helpConfigText" tabindex="0"></pre>
+      </div>
+      <div id="helpCliSection" hidden>
+        <strong>CLI</strong>
+        <pre class="code-block" id="helpCliText"></pre>
+      </div>
+      <div class="toast" id="helpModalToast" role="status"></div>
     </div>
   </div>
 
